@@ -116,6 +116,7 @@ if (-not (Test-Path -LiteralPath $cliMarker) -or -not (Test-Path -LiteralPath $c
 # ---------------------------------------------------------------------------
 Import-Module (Join-Path $resolvedHome 'src/cli/Platform-Functions.psm1') -Force
 Import-Module (Join-Path $resolvedHome 'src/runtime/Modules/Dotbot.Theme/Dotbot.Theme.psd1') -Force -DisableNameChecking
+Import-Module (Join-Path $resolvedHome 'src/runtime/Modules/Dotbot.LegacyYaml/Dotbot.LegacyYaml.psd1') -Force -DisableNameChecking
 
 $ProjectDir = (Get-Location).Path
 $BotDir     = Join-Path $ProjectDir '.bot'
@@ -131,7 +132,7 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     exit 1
 }
 
-if (-not (Test-Path (Join-Path $ProjectDir '.git'))) {
+if (-not (Test-Path -LiteralPath (Join-Path $ProjectDir '.git'))) {
     Write-DotbotWarning 'Current directory is not a git repository.'
     $initGit = Read-DotbotConfirmation -Message 'Initialize a git repository here?' -Default $false
     if (-not $initGit) {
@@ -143,12 +144,33 @@ if (-not (Test-Path (Join-Path $ProjectDir '.git'))) {
         Write-DotbotWarning 'Dry run — would run git init'
     } else {
         & git init --quiet 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $ProjectDir '.git'))) {
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $ProjectDir '.git'))) {
             Write-DotbotError 'Failed to initialize git repository.'
             exit 1
         }
         Write-Success 'Initialized git repository'
     }
+}
+
+# ---------------------------------------------------------------------------
+# Legacy v3.5 YAML manifest migration offer
+# ---------------------------------------------------------------------------
+$legacyYamlFiles = @(Get-DotbotLegacyYamlFile -BotRoot $BotDir)
+if ($legacyYamlFiles.Count -gt 0) {
+    Write-DotbotWarning 'Legacy v3.5 YAML manifests found:'
+    foreach ($file in $legacyYamlFiles) {
+        Write-DotbotCommand "  $file"
+    }
+    if ($DryRun) {
+        Write-DotbotWarning 'Dry run — would convert these to the v4 JSON layout'
+    } elseif (Read-DotbotConfirmation -Message 'Convert them to the v4 JSON layout now?' -Default $true) {
+        Invoke-DotbotWorkflowYamlMigration -BotRoot $BotDir -Force
+        Write-Success 'Legacy YAML migration finished'
+        Write-DotbotCommand 'Review the changes and commit them if .bot/ is tracked.'
+    } else {
+        Write-DotbotWarning 'dotbot v4 does not read YAML manifests — these workflows stay invisible until converted. See MIGRATING.md.'
+    }
+    Write-BlankLine
 }
 
 if ((Test-Path $BotDir) -and -not $Force) {
@@ -239,7 +261,7 @@ workspace/sessions/runs/
 # Project-local runtime state
 runtime/.studio-port
 '@
-Set-Content -Path (Join-Path $BotDir '.gitignore') -Value $botGitignore -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $BotDir '.gitignore') -Value $botGitignore -Encoding UTF8
 
 Write-Success 'Created .bot/workspace tree and .bot/.gitignore'
 
@@ -462,8 +484,8 @@ if ($resolvedWorkflow -or $resolvedStacks.Count -gt 0) {
     }
     $controlSettingsPath = Join-Path $controlDir 'settings.json'
     $existing = [pscustomobject]@{}
-    if (Test-Path $controlSettingsPath) {
-        try { $existing = Get-Content $controlSettingsPath -Raw | ConvertFrom-Json } catch {
+    if (Test-Path -LiteralPath $controlSettingsPath) {
+        try { $existing = Get-Content -LiteralPath $controlSettingsPath -Raw | ConvertFrom-Json } catch {
             $existing = [pscustomobject]@{}
         }
     }
@@ -473,7 +495,7 @@ if ($resolvedWorkflow -or $resolvedStacks.Count -gt 0) {
     if ($resolvedStacks.Count -gt 0) {
         $existing | Add-Member -NotePropertyName 'stacks' -NotePropertyValue $resolvedStacks -Force
     }
-    $existing | ConvertTo-Json -Depth 10 | Set-Content -Path $controlSettingsPath -Encoding UTF8
+    $existing | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $controlSettingsPath -Encoding UTF8
 
     if ($resolvedWorkflow)        { Write-Success "Active workflow: $resolvedWorkflow" }
     if ($resolvedStacks.Count -gt 0) { Write-Success "Active stacks:  $($resolvedStacks -join ', ')" }

@@ -154,9 +154,17 @@ if (Test-Path $worktreeManagerModule) {
         -Message "Genuinely divergent untracked local files must still block patch replay (guard intact), but the blob comparison must NOT use --no-filters: on Windows with core.autocrlf=true a raw hash of a CRLF working-tree leftover never matches the LF branch blob, falsely flagging EOL-only-stale artifacts as divergent and permanently blocking squash-merge retries (issue #517)."
     Assert-True -Name "Apply-TaskBranchPatch surfaces conflict_files + 'rebase_conflict' kind on 3-way apply failure" `
         -Condition (($worktreeManagerSrc -match 'diff\s+--name-only\s+--diff-filter=U') -and
-                    ($worktreeManagerSrc -match "failure_kind\s*=\s*if\s*\(\s*\`$conflictFiles\.Count\s*-gt\s*0\s*\)\s*\{\s*'rebase_conflict'") -and
+                    ($worktreeManagerSrc -match "\`$conflictFiles\.Count\s*-gt\s*0") -and
+                    ($worktreeManagerSrc -match "'rebase_conflict'") -and
                     ($worktreeManagerSrc -match "Merge conflict during squash-merge")) `
         -Message "An add/add conflict on a single file (e.g. .gitignore) must reach the operator as a 'rebase_conflict' pending_question naming the file, not a generic 'merge_command_failed' with empty conflict_files. See botdot task d954f7e7 incident on 2026-05-14."
+    Assert-True -Name "Worktree exclude block leaves the tracked .bot tree alone" `
+        -Condition (($worktreeManagerSrc -match [regex]::Escape("'.mcp.json'")) -and
+                    ($worktreeManagerSrc -notmatch [regex]::Escape("'.bot/workspace/tasks/'")) -and
+                    ($worktreeManagerSrc -notmatch [regex]::Escape("'.bot/content/'")) -and
+                    ($worktreeManagerSrc -notmatch [regex]::Escape("'.bot/hooks/'")) -and
+                    ($worktreeManagerSrc -notmatch [regex]::Escape("'.bot/settings/'"))) `
+        -Message "Ensure-DotbotWorktreeExcludes writes the shared common-dir .git/info/exclude, so any .bot/ entry there also ignores the operator's main checkout. The tracked workspace/content/hooks/settings tree must stay out of that block (issue #681); only generated, never-tracked paths belong in it."
 
     # ───────────────────────────────────────────────────────────────────────
     # End-to-end: Apply-TaskBranchPatch on a real two-branch fixture with
@@ -289,6 +297,66 @@ if (Test-Path $worktreeManagerModule) {
             -Message "Expected success=false with the overwrite guard message, got: $($divResult | ConvertTo-Json -Compress)"
     } finally {
         Remove-Item -Path $divTmp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+
+    $exclTmp = Join-Path ([IO.Path]::GetTempPath()) ('dotbot-excl-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+    $exclWorktree = "$exclTmp-wt"
+    New-Item -ItemType Directory -Path $exclTmp -Force | Out-Null
+    try {
+        Push-Location $exclTmp
+        try {
+            & git init --quiet 2>$null
+            & git config user.email 'test@example.com' 2>$null
+            & git config user.name 'Test' 2>$null
+            & git checkout -b main --quiet 2>$null
+            'base' | Set-Content -Path (Join-Path $exclTmp 'README.md') -NoNewline
+            New-Item -ItemType Directory -Path (Join-Path $exclTmp '.bot/workspace/tasks/standalone') -Force | Out-Null
+            '' | Set-Content -Path (Join-Path $exclTmp '.bot/workspace/tasks/standalone/.gitkeep') -NoNewline
+            & git add -A 2>$null
+            & git commit -m 'dotbot init' --quiet 2>$null
+        } finally {
+            Pop-Location
+        }
+
+        Add-Content -Path (Join-Path $exclTmp '.git/info/exclude') -Value @(
+            '# dotbot generated execution environment: start'
+            '.mcp.json'
+            '.bot/workspace/tasks'
+            '.bot/workspace/tasks/'
+            '.bot/content/'
+            '# dotbot generated execution environment: end'
+        )
+
+        & git -C $exclTmp worktree add --quiet -b 'task/excl-fixture' $exclWorktree main 2>$null
+
+        $excludeFn = (Get-Module Dotbot.Worktree).Invoke({ Get-Command Ensure-DotbotWorktreeExcludes })
+        & $excludeFn -WorktreePath $exclWorktree
+
+        & git -C $exclTmp check-ignore -q --no-index -- '.bot/workspace/tasks' 2>$null
+        Assert-True -Name "Worktree setup leaves .bot/workspace/tasks unignored in the main repo" `
+            -Condition ($LASTEXITCODE -ne 0) `
+            -Message "check-ignore still reports the tracked task tree as ignored: $(& git -C $exclTmp check-ignore -v --no-index -- '.bot/workspace/tasks' 2>$null)"
+        & git -C $exclTmp check-ignore -q --no-index -- '.bot/content/workflows/workflow.json' 2>$null
+        Assert-True -Name "Worktree setup leaves .bot/content unignored in the main repo" `
+            -Condition ($LASTEXITCODE -ne 0) `
+            -Message "Project-tier overrides under .bot/content are tracked and are FrameworkIntegrity protected paths"
+        & git -C $exclTmp check-ignore -q --no-index -- '.mcp.json' 2>$null
+        Assert-True -Name "Worktree setup still ignores generated .mcp.json" `
+            -Condition ($LASTEXITCODE -eq 0) `
+            -Message "The generated execution environment must stay ignored, otherwise 01-git-clean fails every task"
+
+        $exclRunDir = Join-Path $exclTmp '.bot/workspace/tasks/workflow-runs/probe'
+        New-Item -ItemType Directory -Path $exclRunDir -Force | Out-Null
+        Set-Content -Path (Join-Path $exclRunDir 'run.json') -Value '{"id":"wr_probe"}'
+        & git -C $exclTmp add .bot/workspace/tasks/ 2>$null
+        $exclStaged = @(& git -C $exclTmp diff --cached --name-only 2>$null)
+        Assert-True -Name "git add stages new task state without -f" `
+            -Condition ($exclStaged -contains '.bot/workspace/tasks/workflow-runs/probe/run.json') `
+            -Message "Complete-TaskWorktree stages this tree with a plain git add (no -f); staged set was: $($exclStaged -join ', ')"
+    } finally {
+        & git -C $exclTmp worktree remove --force $exclWorktree 2>$null
+        Remove-Item -Path $exclWorktree -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $exclTmp -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     # ───────────────────────────────────────────────────────────────────────
@@ -595,6 +663,14 @@ if (Test-Path $worktreeManagerModule) {
                 -Condition ($generatedStatus.Count -eq 0) `
                 -Message "Generated files should not appear in git status: $($generatedStatus -join '; ')"
 
+            $doctorOut = & pwsh -NoProfile -ExecutionPolicy Bypass `
+                -File (Join-Path $dotbotDir 'src/cli/doctor.ps1') `
+                -BotRoot (Join-Path $e2eResult.worktree_path '.bot') 2>&1
+            $doctorText = (@($doctorOut | ForEach-Object { ConvertTo-SanitizedConsoleText "$_" }) -join "`n")
+            Assert-True -Name "E2E: doctor reports no ignored workspace tree from inside a task worktree" `
+                -Condition ($doctorText -notmatch 'changes here are invisible to git') `
+                -Message "doctor flagged the worktree's own generated .gitignore files: $doctorText"
+
             Assert-PathNotExists -Name "E2E: main checkout still has no .mcp.json" -Path (Join-Path $e2eRoot ".mcp.json")
             Assert-PathNotExists -Name "E2E: main checkout still has no .claude/" -Path (Join-Path $e2eRoot ".claude")
             Assert-PathNotExists -Name "E2E: main checkout still has no .opencode/" -Path (Join-Path $e2eRoot ".opencode")
@@ -691,6 +767,327 @@ if (Test-Path $worktreeManagerModule) {
             & git -C $completeRoot branch -D $completeResult.branch_name 2>&1 | Out-Null
         }
         Remove-TestProject -Path $completeRoot
+    }
+
+    $adoptProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-adopt-target'
+    $adoptRoot = $adoptProj.ProjectRoot
+    $adoptBot = $adoptProj.BotDir
+    $adoptResult = $null
+    try {
+        & git -C $adoptRoot branch -M main 2>&1 | Out-Null
+
+        $adoptTaskId = "t_adopt01"
+        $adoptResult = New-TaskWorktree -TaskId $adoptTaskId -TaskName "adopts checked-out branch" `
+                                        -ProjectRoot $adoptRoot -BotRoot $adoptBot
+        Assert-True -Name "Adopt target: New-TaskWorktree returns success" `
+            -Condition ($adoptResult -and $adoptResult.success -eq $true) `
+            -Message "Expected success, got: $($adoptResult | ConvertTo-Json -Compress)"
+
+        if ($adoptResult -and $adoptResult.success -and (Test-Path $adoptResult.worktree_path)) {
+            $adoptMapPath = Join-Path $adoptBot ".control/worktree-map.json"
+            $recordedBefore = ((Get-Content $adoptMapPath -Raw | ConvertFrom-Json).$adoptTaskId).base_branch
+            Assert-Equal -Name "Adopt target: worktree-map records main at creation" `
+                -Expected "main" -Actual "$recordedBefore"
+
+            "adopted artifact" | Set-Content -Path (Join-Path $adoptResult.worktree_path "adopt-artifact.txt") -Encoding UTF8
+
+            & git -C $adoptRoot checkout -b workflow/integration-run --quiet 2>&1 | Out-Null
+            $adoptMainBefore = (& git -C $adoptRoot rev-parse main 2>$null).Trim()
+
+            $adoptMerge = Complete-TaskWorktree -TaskId $adoptTaskId -ProjectRoot $adoptRoot -BotRoot $adoptBot -SkipRemotePush
+            Assert-True -Name "Adopt target: merge succeeds against the checked-out branch" `
+                -Condition ($adoptMerge.success -eq $true) `
+                -Message "Expected success, got: $($adoptMerge | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-True -Name "Adopt target: message names the reconciliation" `
+                -Condition ([bool]("$($adoptMerge.message)" -match 'reconciled')) `
+                -Message "Expected the reconciliation to be surfaced, got: $($adoptMerge.message)"
+            Assert-Equal -Name "Adopt target: merged into the checked-out branch, not main" `
+                -Expected "Squash-merged to workflow/integration-run" `
+                -Actual ("$($adoptMerge.message)" -replace ' and cleaned up.*$', '')
+            Assert-Equal -Name "Adopt target: main is left untouched" `
+                -Expected $adoptMainBefore `
+                -Actual ((& git -C $adoptRoot rev-parse main 2>$null).Trim())
+            Assert-Equal -Name "Adopt target: checkout stays on the operator's branch" `
+                -Expected "workflow/integration-run" `
+                -Actual ((& git -C $adoptRoot rev-parse --abbrev-ref HEAD 2>$null).Trim())
+            Assert-PathExists -Name "Adopt target: artifact present on the integration branch" `
+                -Path (Join-Path $adoptRoot "adopt-artifact.txt")
+        }
+    } finally {
+        if ($adoptResult -and $adoptResult.worktree_path -and (Test-Path $adoptResult.worktree_path)) {
+            & git -C $adoptRoot worktree remove -f $adoptResult.worktree_path 2>&1 | Out-Null
+        }
+        if ($adoptResult -and $adoptResult.branch_name) {
+            & git -C $adoptRoot branch -D $adoptResult.branch_name 2>&1 | Out-Null
+        }
+        Remove-TestProject -Path $adoptRoot
+    }
+
+    $reqProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-requested-target'
+    $reqRoot = $reqProj.ProjectRoot
+    $reqBot = $reqProj.BotDir
+    $reqResult = $null
+    try {
+        & git -C $reqRoot branch -M main 2>&1 | Out-Null
+        & git -C $reqRoot branch workflow/explicit-run 2>&1 | Out-Null
+
+        $reqTaskId = "t_reqbase1"
+        $reqResult = New-TaskWorktree -TaskId $reqTaskId -TaskName "honours explicit base" `
+                                      -ProjectRoot $reqRoot -BotRoot $reqBot
+        if ($reqResult -and $reqResult.success -and (Test-Path $reqResult.worktree_path)) {
+            "explicit artifact" | Set-Content -Path (Join-Path $reqResult.worktree_path "explicit-artifact.txt") -Encoding UTF8
+
+            $reqMainBefore = (& git -C $reqRoot rev-parse main 2>$null).Trim()
+            $reqMerge = Complete-TaskWorktree -TaskId $reqTaskId -ProjectRoot $reqRoot -BotRoot $reqBot `
+                                              -BaseBranch 'workflow/explicit-run' -SkipRemotePush
+            Assert-True -Name "Explicit base: merge succeeds" `
+                -Condition ($reqMerge.success -eq $true) `
+                -Message "Expected success, got: $($reqMerge | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-Equal -Name "Explicit base: -BaseBranch outranks the recorded value" `
+                -Expected "Squash-merged to workflow/explicit-run" `
+                -Actual ("$($reqMerge.message)" -replace ' and cleaned up.*$', '')
+            Assert-Equal -Name "Explicit base: main untouched" `
+                -Expected $reqMainBefore `
+                -Actual ((& git -C $reqRoot rev-parse main 2>$null).Trim())
+        }
+    } finally {
+        if ($reqResult -and $reqResult.worktree_path -and (Test-Path $reqResult.worktree_path)) {
+            & git -C $reqRoot worktree remove -f $reqResult.worktree_path 2>&1 | Out-Null
+        }
+        if ($reqResult -and $reqResult.branch_name) {
+            & git -C $reqRoot branch -D $reqResult.branch_name 2>&1 | Out-Null
+        }
+        Remove-TestProject -Path $reqRoot
+    }
+
+    $cfgProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-configured-target'
+    $cfgRoot = $cfgProj.ProjectRoot
+    $cfgBot = $cfgProj.BotDir
+    $cfgResult = $null
+    try {
+        & git -C $cfgRoot branch -M main 2>&1 | Out-Null
+        & git -C $cfgRoot branch develop 2>&1 | Out-Null
+        '{ "git": { "base_branch": "develop" } }' |
+            Set-Content -Path (Join-Path $cfgProj.ControlDir "settings.json") -Encoding UTF8
+
+        $cfgResult = New-TaskWorktree -TaskId "t_cfgbase1" -TaskName "honours configured base" `
+                                      -ProjectRoot $cfgRoot -BotRoot $cfgBot
+        if ($cfgResult -and $cfgResult.success -and (Test-Path $cfgResult.worktree_path)) {
+            "configured artifact" | Set-Content -Path (Join-Path $cfgResult.worktree_path "cfg-artifact.txt") -Encoding UTF8
+
+            & git -C $cfgRoot checkout main --quiet 2>&1 | Out-Null
+            $cfgMainBefore = (& git -C $cfgRoot rev-parse main 2>$null).Trim()
+
+            $cfgMerge = Complete-TaskWorktree -TaskId "t_cfgbase1" -ProjectRoot $cfgRoot -BotRoot $cfgBot -SkipRemotePush
+            Assert-True -Name "#466 precedence: merge succeeds" `
+                -Condition ($cfgMerge.success -eq $true) `
+                -Message "Expected success, got: $($cfgMerge | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-Equal -Name "#466 precedence: configured git.base_branch outranks the checked-out branch" `
+                -Expected "Squash-merged to develop" `
+                -Actual ("$($cfgMerge.message)" -replace ' and cleaned up.*$', '')
+            Assert-Equal -Name "#466 precedence: main is not written to" `
+                -Expected $cfgMainBefore `
+                -Actual ((& git -C $cfgRoot rev-parse main 2>$null).Trim())
+        }
+    } finally {
+        if ($cfgResult -and $cfgResult.worktree_path -and (Test-Path $cfgResult.worktree_path)) {
+            & git -C $cfgRoot worktree remove -f $cfgResult.worktree_path 2>&1 | Out-Null
+        }
+        if ($cfgResult -and $cfgResult.branch_name) {
+            & git -C $cfgRoot branch -D $cfgResult.branch_name 2>&1 | Out-Null
+        }
+        Remove-TestProject -Path $cfgRoot
+    }
+
+    $tbProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-taskbranch-target'
+    $tbRoot = $tbProj.ProjectRoot
+    $tbBot = $tbProj.BotDir
+    $tbResult = $null
+    try {
+        & git -C $tbRoot branch -M main 2>&1 | Out-Null
+        $tbResult = New-TaskWorktree -TaskId "t_tbguard1" -TaskName "declines task branch" `
+                                     -ProjectRoot $tbRoot -BotRoot $tbBot
+        if ($tbResult -and $tbResult.success -and (Test-Path $tbResult.worktree_path)) {
+            "task branch guard" | Set-Content -Path (Join-Path $tbResult.worktree_path "tb-artifact.txt") -Encoding UTF8
+            & git -C $tbRoot checkout -b ('task' + '/unrelated-parked') --quiet 2>&1 | Out-Null
+
+            $tbMerge = Complete-TaskWorktree -TaskId "t_tbguard1" -ProjectRoot $tbRoot -BotRoot $tbBot -SkipRemotePush
+            Assert-True -Name "Task-branch guard: merge succeeds" `
+                -Condition ($tbMerge.success -eq $true) `
+                -Message "Expected success, got: $($tbMerge | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-Equal -Name "Task-branch guard: falls back to main rather than adopting a task branch" `
+                -Expected "Squash-merged to main" `
+                -Actual ("$($tbMerge.message)" -replace ' and cleaned up.*$', '')
+        }
+    } finally {
+        if ($tbResult -and $tbResult.worktree_path -and (Test-Path $tbResult.worktree_path)) {
+            & git -C $tbRoot worktree remove -f $tbResult.worktree_path 2>&1 | Out-Null
+        }
+        if ($tbResult -and $tbResult.branch_name) {
+            & git -C $tbRoot branch -D $tbResult.branch_name 2>&1 | Out-Null
+        }
+        Remove-TestProject -Path $tbRoot
+    }
+
+    $decProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-decisions-stash'
+    $decRoot = $decProj.ProjectRoot
+    $decBot = $decProj.BotDir
+    $decResult = $null
+    try {
+        & git -C $decRoot branch -M main 2>&1 | Out-Null
+
+        $decFile = Join-Path $decBot "workspace/decisions/proposed/dec-001-stash.md"
+        New-Item -ItemType Directory -Force -Path (Split-Path $decFile -Parent) | Out-Null
+        "on main" | Set-Content -Path $decFile -Encoding UTF8
+        & git -C $decRoot add -f -- ".bot/workspace/decisions/proposed/dec-001-stash.md" 2>&1 | Out-Null
+        & git -C $decRoot commit -m "docs: dec-001 on main" --quiet 2>&1 | Out-Null
+
+        $decResult = New-TaskWorktree -TaskId "t_decstash" -TaskName "stashes decisions" `
+                                      -ProjectRoot $decRoot -BotRoot $decBot
+        if ($decResult -and $decResult.success -and (Test-Path $decResult.worktree_path)) {
+            "decisions artifact" | Set-Content -Path (Join-Path $decResult.worktree_path "dec-artifact.txt") -Encoding UTF8
+
+            & git -C $decRoot checkout --detach main --quiet 2>&1 | Out-Null
+            "dirty and uncommitted" | Set-Content -Path $decFile -Encoding UTF8
+
+            $decMerge = Complete-TaskWorktree -TaskId "t_decstash" -ProjectRoot $decRoot -BotRoot $decBot -SkipRemotePush
+            Assert-True -Name "Decisions stash: merge succeeds with a dirty tracked decisions file" `
+                -Condition ($decMerge.success -eq $true) `
+                -Message "Expected success, got: $($decMerge | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-PathExists -Name "Decisions stash: task artifact merged" `
+                -Path (Join-Path $decRoot "dec-artifact.txt")
+            $decStashes = @(& git -C $decRoot stash list 2>$null)
+            Assert-Equal -Name "Decisions stash: no stash entry left behind" `
+                -Expected 0 `
+                -Actual $decStashes.Count `
+                -Message "Leftover stash(es): $($decStashes -join ' | ')"
+            Assert-FileContains -Name "Decisions stash: the operator's dirty content is restored" `
+                -Path $decFile -Pattern 'dirty and uncommitted'
+        }
+    } finally {
+        if ($decResult -and $decResult.worktree_path -and (Test-Path $decResult.worktree_path)) {
+            & git -C $decRoot worktree remove -f $decResult.worktree_path 2>&1 | Out-Null
+        }
+        if ($decResult -and $decResult.branch_name) {
+            & git -C $decRoot branch -D $decResult.branch_name 2>&1 | Out-Null
+        }
+        Remove-TestProject -Path $decRoot
+    }
+
+    $aobRepo = New-TestProject -Prefix 'dotbot-test-assert-onbase'
+    try {
+        & git -C $aobRepo branch -M main 2>&1 | Out-Null
+        & git -C $aobRepo branch develop 2>&1 | Out-Null
+        $aobFn = (Get-Module Dotbot.Worktree).Invoke({ Get-Command Assert-OnBaseBranch })
+
+        Assert-Equal -Name "Assert-OnBaseBranch: returns the branch when already on it" `
+            -Expected "main" -Actual (& $aobFn -ProjectRoot $aobRepo -BranchName 'main')
+
+        & git -C $aobRepo checkout develop --quiet 2>&1 | Out-Null
+        Assert-Equal -Name "Assert-OnBaseBranch: checks out the requested branch" `
+            -Expected "main" -Actual (& $aobFn -ProjectRoot $aobRepo -BranchName 'main')
+        Assert-Equal -Name "Assert-OnBaseBranch: checkout actually moved HEAD" `
+            -Expected "main" -Actual ((& git -C $aobRepo rev-parse --abbrev-ref HEAD 2>$null).Trim())
+
+        & git -C $aobRepo checkout --detach main --quiet 2>&1 | Out-Null
+        Assert-Equal -Name "Assert-OnBaseBranch: returns the target from a detached HEAD" `
+            -Expected "main" -Actual (& $aobFn -ProjectRoot $aobRepo -BranchName 'main')
+        Assert-Equal -Name "Assert-OnBaseBranch: re-attaches a detached HEAD to the target" `
+            -Expected "main" -Actual ((& git -C $aobRepo rev-parse --abbrev-ref HEAD 2>$null).Trim())
+
+        & git -C $aobRepo checkout develop --quiet 2>&1 | Out-Null
+        "differs on develop" | Set-Content -Path (Join-Path $aobRepo "blocker.txt") -Encoding UTF8
+        & git -C $aobRepo add blocker.txt 2>&1 | Out-Null
+        & git -C $aobRepo commit -m "feat: blocker on develop" --quiet 2>&1 | Out-Null
+        "dirty and uncommitted" | Set-Content -Path (Join-Path $aobRepo "blocker.txt") -Encoding UTF8
+
+        $aobErr = ""
+        try { & $aobFn -ProjectRoot $aobRepo -BranchName 'main' } catch { $aobErr = "$($_.Exception.Message)" }
+        Assert-True -Name "Assert-OnBaseBranch: throws when the checkout is blocked" `
+            -Condition ([bool]$aobErr) -Message "Expected a throw for a blocked checkout"
+        Assert-True -Name "Assert-OnBaseBranch: throw still names both branches" `
+            -Condition ([bool]($aobErr -match 'currently on')) -Message "Got: $aobErr"
+        Assert-True -Name "Assert-OnBaseBranch: throw carries git's own reason" `
+            -Condition ([bool]($aobErr -match 'would be overwritten')) `
+            -Message "Expected git's stderr in the message, got: $aobErr"
+    } finally {
+        Remove-TestProject -Path $aobRepo
+    }
+
+    # Regression (#655): a multi-task workflow run passes -SkipRemotePush so
+    # the shared base branch is pushed once at the end of the run instead of
+    # once per task completion — each push fires the remote's full CI
+    # pipeline, so N tasks previously meant N CI runs.
+    $pushProj = New-TestProjectFromGolden -Flavor 'default' -Prefix 'dotbot-test-complete-push'
+    $pushRoot = $pushProj.ProjectRoot
+    $pushBot = $pushProj.BotDir
+    $pushBareRemote = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-test-push-remote-$([System.Guid]::NewGuid().ToString().Substring(0,8)).git"
+    $pushResultA = $null
+    $pushResultB = $null
+    try {
+        Push-Location $pushRoot
+        & git branch -M main 2>&1 | Out-Null
+        Pop-Location
+
+        & git init --bare --quiet $pushBareRemote 2>&1 | Out-Null
+        & git -C $pushRoot remote add origin $pushBareRemote 2>&1 | Out-Null
+
+        $pushTaskIdA = "t_pushA001"
+        $pushResultA = New-TaskWorktree -TaskId $pushTaskIdA -TaskName "skip remote push task" `
+            -ProjectRoot $pushRoot -BotRoot $pushBot
+        Assert-True -Name "SkipRemotePush regression: first New-TaskWorktree returns success" `
+            -Condition ($pushResultA -and $pushResultA.success -eq $true) `
+            -Message "Expected New-TaskWorktree success, got: $($pushResultA | ConvertTo-Json -Compress)"
+
+        if ($pushResultA -and $pushResultA.success -and (Test-Path $pushResultA.worktree_path)) {
+            "skip push artifact" | Set-Content -Path (Join-Path $pushResultA.worktree_path "skip-push-artifact.txt") -Encoding UTF8
+
+            $pushMergeA = Complete-TaskWorktree -TaskId $pushTaskIdA -ProjectRoot $pushRoot -BotRoot $pushBot -SkipRemotePush
+            Assert-True -Name "SkipRemotePush regression: merge succeeds with -SkipRemotePush" `
+                -Condition ($pushMergeA.success -eq $true) `
+                -Message "Expected success, got: $($pushMergeA | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-True -Name "SkipRemotePush regression: push not attempted" `
+                -Condition ($pushMergeA.push_result.attempted -eq $false) `
+                -Message "Expected push_result.attempted false, got: $($pushMergeA.push_result | ConvertTo-Json -Compress)"
+
+            & git -C $pushBareRemote rev-parse --verify main 2>$null | Out-Null
+            Assert-True -Name "SkipRemotePush regression: origin main ref not created" `
+                -Condition ($LASTEXITCODE -ne 0)
+        }
+
+        $pushTaskIdB = "t_pushB002"
+        $pushResultB = New-TaskWorktree -TaskId $pushTaskIdB -TaskName "default push task" `
+            -ProjectRoot $pushRoot -BotRoot $pushBot
+        Assert-True -Name "SkipRemotePush regression: second New-TaskWorktree returns success" `
+            -Condition ($pushResultB -and $pushResultB.success -eq $true) `
+            -Message "Expected New-TaskWorktree success, got: $($pushResultB | ConvertTo-Json -Compress)"
+
+        if ($pushResultB -and $pushResultB.success -and (Test-Path $pushResultB.worktree_path)) {
+            "default push artifact" | Set-Content -Path (Join-Path $pushResultB.worktree_path "default-push-artifact.txt") -Encoding UTF8
+
+            $pushMergeB = Complete-TaskWorktree -TaskId $pushTaskIdB -ProjectRoot $pushRoot -BotRoot $pushBot
+            Assert-True -Name "SkipRemotePush regression: default merge succeeds" `
+                -Condition ($pushMergeB.success -eq $true) `
+                -Message "Expected success, got: $($pushMergeB | ConvertTo-Json -Depth 10 -Compress)"
+            Assert-True -Name "SkipRemotePush regression: default push attempted and succeeds" `
+                -Condition ($pushMergeB.push_result.attempted -eq $true -and $pushMergeB.push_result.success -eq $true) `
+                -Message "Expected push attempted+success, got: $($pushMergeB.push_result | ConvertTo-Json -Compress)"
+
+            & git -C $pushBareRemote rev-parse --verify main 2>$null | Out-Null
+            Assert-True -Name "SkipRemotePush regression: origin main ref created after default push" `
+                -Condition ($LASTEXITCODE -eq 0)
+        }
+    } finally {
+        foreach ($pr in @($pushResultA, $pushResultB)) {
+            if ($pr -and $pr.worktree_path -and (Test-Path $pr.worktree_path)) {
+                & git -C $pushRoot worktree remove -f $pr.worktree_path 2>&1 | Out-Null
+            }
+            if ($pr -and $pr.branch_name) {
+                & git -C $pushRoot branch -D $pr.branch_name 2>&1 | Out-Null
+            }
+        }
+        Remove-TestProject -Path $pushRoot
+        Remove-Item -LiteralPath $pushBareRemote -Recurse -Force -ErrorAction SilentlyContinue
     }
 
     $unbornRoot = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-test-unborn-complete-$([System.Guid]::NewGuid().ToString().Substring(0,8))"
@@ -820,6 +1217,77 @@ if (Test-Path $worktreeManagerModule) {
             Remove-Item -Path $unbornWorktreeRoot -Recurse -Force -ErrorAction SilentlyContinue
         }
         Remove-TestProject -Path $unbornRoot
+    }
+
+    # #570: two orphan tasks (both cut while main was unborn) that write the SAME
+    # file collide on merge with no common ancestor. The second merge must be
+    # classified 'unrelated_history' (an actionable operator prompt) rather than
+    # the opaque, unrecoverable 'rebase_conflict'.
+    $collRoot = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-test-orphan-collide-$([System.Guid]::NewGuid().ToString().Substring(0,8))"
+    $collBot  = Join-Path $collRoot ".bot"
+    $collA = $null; $collB = $null
+    try {
+        New-Item -ItemType Directory -Path $collRoot -Force | Out-Null
+        & git -C $collRoot init --quiet 2>&1 | Out-Null
+        & git -C $collRoot config user.email "test@dotbot.dev" 2>&1 | Out-Null
+        & git -C $collRoot config user.name "Dotbot Test" 2>&1 | Out-Null
+        & git -C $collRoot symbolic-ref HEAD refs/heads/main 2>&1 | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $collBot ".control") -Force | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $collBot "workspace/tasks") -Force | Out-Null
+        ".control/`n" | Set-Content -Path (Join-Path $collBot ".gitignore") -Encoding UTF8
+
+        # Task B is cut first (earlier orphan), then task A — both while main is unborn.
+        $collB = New-TaskWorktree -TaskId "t_collide0" -TaskName "earlier orphan writes shared file" -ProjectRoot $collRoot -BotRoot $collBot
+        $collA = New-TaskWorktree -TaskId "t_collide2" -TaskName "later orphan writes shared file" -ProjectRoot $collRoot -BotRoot $collBot
+
+        if ($collA -and $collA.success -and $collB -and $collB.success) {
+            $collRun = Join-Path $collBot "workspace/tasks/workflow-runs/2026-07-02-collide"
+            New-Item -ItemType Directory -Force -Path $collRun | Out-Null
+            @{ id = "wr_collide1"; workflow = "start-from-prompt"; status = "running" } |
+                ConvertTo-Json -Depth 10 | Set-Content -Path (Join-Path $collRun "run.json") -Encoding UTF8
+            @{ id = "t_collide2"; name = "Later orphan"; status = "done"; completed_at = "2026-07-02T12:10:00Z"
+               provenance = @{ workflow = "start-from-prompt"; run_id = "wr_collide1"; definition_name = "Later orphan"; expanded_by = $null } } |
+                ConvertTo-Json -Depth 20 | Set-Content -Path (Join-Path $collRun "t_collide2.json") -Encoding UTF8
+            @{ id = "t_collide0"; name = "Earlier orphan"; status = "in-progress"
+               provenance = @{ workflow = "start-from-prompt"; run_id = "wr_collide1"; definition_name = "Earlier orphan"; expanded_by = $null } } |
+                ConvertTo-Json -Depth 20 | Set-Content -Path (Join-Path $collRun "t_collide0.json") -Encoding UTF8
+
+            # BOTH tasks write the same path with different content.
+            "content from later task A" | Set-Content -Path (Join-Path $collA.worktree_path "shared-artifact.txt") -Encoding UTF8
+            "content from earlier task B" | Set-Content -Path (Join-Path $collB.worktree_path "shared-artifact.txt") -Encoding UTF8
+
+            # Merge A first — initializes unborn main with A's shared-artifact.txt.
+            $collMergeA = Complete-TaskWorktree -TaskId "t_collide2" -ProjectRoot $collRoot -BotRoot $collBot
+            Assert-True -Name "#570 orphan-collision: first orphan merges (initializes main)" `
+                -Condition ($collMergeA.success -eq $true) `
+                -Message "Expected success, got: $($collMergeA | ConvertTo-Json -Depth 8 -Compress)"
+
+            # Merge B — same file, no common ancestor -> unrelated-history collision.
+            $collTaskB = Join-Path $collRun "t_collide0.json"
+            $tb = Get-Content -LiteralPath $collTaskB -Raw | ConvertFrom-Json
+            $tb.status = "done"; $tb | ConvertTo-Json -Depth 20 | Set-Content -Path $collTaskB -Encoding UTF8
+
+            $collMergeB = Complete-TaskWorktree -TaskId "t_collide0" -ProjectRoot $collRoot -BotRoot $collBot
+            Assert-True -Name "#570 orphan-collision: second orphan same-file merge fails (not silent success)" `
+                -Condition ($collMergeB.success -eq $false) `
+                -Message "Expected failure, got: $($collMergeB | ConvertTo-Json -Depth 8 -Compress)"
+            Assert-Equal -Name "#570 orphan-collision: classified unrelated_history (not opaque rebase_conflict)" `
+                -Expected "unrelated_history" `
+                -Actual "$($collMergeB.failure_kind)"
+            Assert-True -Name "#570 orphan-collision: conflict file reported" `
+                -Condition (@($collMergeB.conflict_files | Where-Object { $_ -match 'shared-artifact\.txt' }).Count -gt 0) `
+                -Message "Expected shared-artifact.txt in conflict_files, got: $($collMergeB.conflict_files -join ', ')"
+        } else {
+            Write-TestResult -Name "#570 orphan-collision: setup" -Status Fail -Message "worktree setup failed: A=$($collA | ConvertTo-Json -Compress) B=$($collB | ConvertTo-Json -Compress)"
+        }
+    } finally {
+        foreach ($r in @($collA, $collB)) {
+            if ($r -and $r.worktree_path -and (Test-Path $r.worktree_path)) { & git -C $collRoot worktree remove -f $r.worktree_path 2>&1 | Out-Null }
+            if ($r -and $r.branch_name) { & git -C $collRoot branch -D $r.branch_name 2>&1 | Out-Null }
+        }
+        $collWtRoot = Join-Path (Split-Path $collRoot -Parent) "worktrees/$(Split-Path $collRoot -Leaf)"
+        if (Test-Path $collWtRoot) { Remove-Item -Path $collWtRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        Remove-TestProject -Path $collRoot
     }
 } else {
     Write-TestResult -Name "Dotbot.Worktree module exists" -Status Fail -Message "Module not found at $worktreeManagerModule"
@@ -967,6 +1435,80 @@ if (Test-Path $extractCommitInfoScript) {
         -Message "Expected workspace_short_id a1b2c3d4 from full GUID bot tag"
 } else {
     Write-TestResult -Name "Extract-CommitInfo module exists" -Status Fail -Message "Module not found at $extractCommitInfoScript"
+}
+
+Write-Host ""
+
+# BRACKETED PROJECT PATHS
+# ═══════════════════════════════════════════════════════════════════
+
+Write-Host "  BRACKETED PROJECT PATHS" -ForegroundColor Cyan
+Write-Host "  ────────────────────────────────────────────" -ForegroundColor DarkGray
+
+$bracketParent = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-test-bracket-$([System.Guid]::NewGuid().ToString().Substring(0,8))"
+$bracketRoot = Join-Path $bracketParent 'bracket[v2]'
+try {
+    [System.IO.Directory]::CreateDirectory($bracketRoot) | Out-Null
+    & git init -b main --quiet -- $bracketRoot 2>&1 | Out-Null
+    & git -C $bracketRoot config user.email "test@dotbot.dev" 2>&1 | Out-Null
+    & git -C $bracketRoot config user.name "Dotbot Test" 2>&1 | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $bracketRoot 'README.md'), "seed`n")
+    & git -C $bracketRoot add -A 2>&1 | Out-Null
+    & git -C $bracketRoot commit -m "seed" --quiet 2>&1 | Out-Null
+
+    Assert-True -Name "bracketed fixture is a real git repo" `
+        -Condition ([System.IO.Directory]::Exists((Join-Path $bracketRoot '.git'))) `
+        -Message "Fixture setup failed at $bracketRoot"
+
+    $env:DOTBOT_HOME = $dotbotDir
+    Push-Location -LiteralPath $bracketRoot
+    try {
+        $bracketInitOut = & pwsh -NoProfile -File (Join-Path $dotbotDir 'bin/dotbot.ps1') init -y 2>&1
+        $bracketInitCode = $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
+
+    Assert-Equal -Name "dotbot init exits 0 in a directory containing [ ]" `
+        -Expected 0 -Actual $bracketInitCode `
+        -Message "init output: $($bracketInitOut -join ' ')"
+    Assert-True -Name "dotbot init creates .bot in a directory containing [ ]" `
+        -Condition ([System.IO.Directory]::Exists((Join-Path $bracketRoot '.bot'))) `
+        -Message "A wildcard-interpreting .git probe makes init report 'not a git repository' for a repo that is one"
+
+    Push-Location -LiteralPath $bracketRoot
+    try {
+        $bracketResolved = Get-DotbotProjectBotPath
+    } finally {
+        Pop-Location
+    }
+
+    Assert-Equal -Name "Get-DotbotProjectBotPath resolves a project path containing [ ]" `
+        -Expected (Join-Path $bracketRoot '.bot') -Actual $bracketResolved `
+        -Message "Falling through to the temp-directory fallback silently redirects every consumer away from the project"
+
+    $bracketTaskId = "beefcafe-1111-2222-3333-444455556666"
+    $bracketWt = New-TaskWorktree -TaskId $bracketTaskId -TaskName "bracket-paths" `
+                                  -ProjectRoot $bracketRoot -BotRoot (Join-Path $bracketRoot '.bot')
+
+    Assert-True -Name "New-TaskWorktree succeeds under a path containing [ ]" `
+        -Condition ($null -ne $bracketWt -and $bracketWt.success -eq $true) `
+        -Message "Got: $($bracketWt | ConvertTo-Json -Compress)"
+    if ($bracketWt -and $bracketWt.success) {
+        Assert-True -Name "task worktree created under a path containing [ ] has its .git marker" `
+            -Condition ([System.IO.File]::Exists((Join-Path $bracketWt.worktree_path '.git')) -or [System.IO.Directory]::Exists((Join-Path $bracketWt.worktree_path '.git'))) `
+            -Message "Worktree at $($bracketWt.worktree_path) has no .git marker"
+    }
+} finally {
+    if ([System.IO.Directory]::Exists($bracketRoot)) {
+        foreach ($wtLine in @(& git -C $bracketRoot worktree list --porcelain 2>$null)) {
+            if ([string]$wtLine -match '^worktree (.+)$') {
+                $wtPath = $Matches[1].Trim()
+                if ($wtPath -and $wtPath -ne $bracketRoot) { & git -C $bracketRoot worktree remove --force $wtPath 2>&1 | Out-Null }
+            }
+        }
+    }
+    Remove-Item -LiteralPath $bracketParent -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host ""
@@ -3287,6 +3829,7 @@ if (Test-Path $mergeEscModule) {
     # kind → template mapping. Test it directly: cheap, deterministic, no FS I/O.
     $kindCases = @(
         @{ Kind = 'rebase_conflict';      ExpectedId = 'merge-conflict';   ExpectedOptionCount = 3 }
+        @{ Kind = 'unrelated_history';    ExpectedId = 'merge-unrelated-history'; ExpectedOptionCount = 3 }
         @{ Kind = 'branch_missing';       ExpectedId = 'branch-missing';   ExpectedOptionCount = 2 }
         @{ Kind = 'merge_command_failed'; ExpectedId = 'merge-failed';     ExpectedOptionCount = 3 }
         @{ Kind = 'commit_failed';        ExpectedId = 'commit-failed';    ExpectedOptionCount = 2 }
@@ -3320,7 +3863,7 @@ if (Test-Path $mergeEscModule) {
         # rebase_conflict puts file names in context (canonical "conflict files"
         # phrasing). All other kinds put the message + failure_detail in context
         # so the operator sees git output / exception text.
-        if ($kind -eq 'rebase_conflict') {
+        if ($kind -in @('rebase_conflict', 'unrelated_history')) {
             Assert-True -Name "Kind dispatch ($kind): context lists conflict files" `
                 -Condition ($pq.context -match 'src/foo\.cs' -and $pq.context -match 'src/bar\.cs') `
                 -Message "Expected conflict files in context"
@@ -4405,6 +4948,156 @@ if (Test-Path $productApiModule) {
         Assert-True -Name "ProductDocumentRaw blocks path traversal" `
             -Condition ($rawTraversal.Found -eq $false) `
             -Message "Path traversal should return not found"
+
+        # ── Pending-review worktree product tests (issue #519) ──
+
+        $pendingWtRoot  = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-pending-wt-$([guid]::NewGuid().ToString().Substring(0,8))"
+        $pendingWtProductDir = Join-Path $pendingWtRoot ".bot" "workspace" "product"
+        New-Item -Path $pendingWtProductDir -ItemType Directory -Force | Out-Null
+
+        $pendingTaskId = [guid]::NewGuid().ToString()
+        # Use v2 layout: workflow-runs/{run}/*.json with status field
+        $wrRunDir = Join-Path $productBotRoot "workspace/tasks/workflow-runs/wr_test01"
+        New-Item -Path $wrRunDir -ItemType Directory -Force | Out-Null
+        Set-Content -Path (Join-Path $wrRunDir "task-pending.json") `
+            -Value (@{ id = $pendingTaskId; name = "Pending Task"; status = "needs-review"; schema_version = 2 } | ConvertTo-Json) `
+            -Encoding UTF8
+
+        $wtMap = @{ $pendingTaskId = @{ worktree_path = $pendingWtRoot; task_name = "Pending Task"; branch_name = "task/test" } }
+        Set-Content -Path (Join-Path $controlDir "worktree-map.json") `
+            -Value ($wtMap | ConvertTo-Json -Depth 5) -Encoding UTF8
+
+        Set-Content -Path (Join-Path $pendingWtProductDir "feature-spec.md") -Value "# Feature Spec" -Encoding UTF8
+
+        # Re-initialize so the module picks up the new worktree-map + tasks dir
+        Initialize-ProductAPI -BotRoot $productBotRoot -ControlDir $controlDir
+
+        $docsWithPending = @((Get-ProductList).docs)
+        $pendingEntry = $docsWithPending | Where-Object { $_.name -eq 'feature-spec' }
+        Assert-True -Name "ProductAPI includes needs-review worktree artifact in list" `
+            -Condition ($null -ne $pendingEntry) `
+            -Message "Pending artifact 'feature-spec' missing from product list"
+        Assert-True -Name "ProductAPI sets pending_review=true on worktree artifact" `
+            -Condition ($pendingEntry.pending_review -eq $true) `
+            -Message "Expected pending_review=true on 'feature-spec'"
+        Assert-Equal -Name "ProductAPI sets correct task_id on pending artifact" `
+            -Expected $pendingTaskId `
+            -Actual $pendingEntry.task_id
+        Assert-Equal -Name "ProductAPI sets correct task_name on pending artifact" `
+            -Expected "Pending Task" `
+            -Actual $pendingEntry.task_name
+
+        # Main doc takes precedence — mission.md exists in main, should NOT gain pending_review flag
+        Set-Content -Path (Join-Path $pendingWtProductDir "mission.md") -Value "# Pending Mission" -Encoding UTF8
+        $docsDedup = @((Get-ProductList).docs)
+        $missionEntries = @($docsDedup | Where-Object { $_.name -eq 'mission' })
+        Assert-Equal -Name "ProductAPI deduplicates: main doc wins over pending copy" `
+            -Expected 1 `
+            -Actual $missionEntries.Count
+        Assert-True -Name "ProductAPI main doc retains no pending_review flag" `
+            -Condition (-not $missionEntries[0].ContainsKey('pending_review') -or $missionEntries[0].pending_review -ne $true) `
+            -Message "Main workspace doc should not be marked pending_review"
+
+        # Get-ProductDocument falls back to pending worktree
+        $pendingDocResult = Get-ProductDocument -Name "feature-spec"
+        Assert-True -Name "ProductDocument falls back to needs-review worktree" `
+            -Condition ($pendingDocResult.success -eq $true -and $pendingDocResult.content -match 'Feature Spec') `
+            -Message "Get-ProductDocument did not fall back to pending worktree"
+
+        # Get-ProductDocumentRaw falls back to pending worktree
+        # Use a name absent from main workspace/product so fallback path is exercised
+        $pendingSvgContent = '<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'
+        Set-Content -Path (Join-Path $pendingWtProductDir "pending-only.svg") `
+            -Value $pendingSvgContent -Encoding UTF8 -NoNewline
+        $pendingRawSvg = Get-ProductDocumentRaw -Name "pending-only.svg"
+        Assert-True -Name "ProductDocumentRaw falls back to needs-review worktree for SVG" `
+            -Condition ($pendingRawSvg.Found -eq $true) `
+            -Message "Get-ProductDocumentRaw did not fall back to pending worktree for pending-only.svg"
+        Assert-Equal -Name "ProductDocumentRaw returns correct MIME type for pending SVG" `
+            -Expected "image/svg+xml" `
+            -Actual $pendingRawSvg.MimeType
+        Assert-True -Name "ProductDocumentRaw returns correct content for pending SVG" `
+            -Condition ($pendingRawSvg.TextContent -eq $pendingSvgContent) `
+            -Message "Pending SVG content mismatch"
+
+        $pendingRawMissing = Get-ProductDocumentRaw -Name "diagram-pending.svg"
+        Assert-True -Name "ProductDocumentRaw returns Found=false for truly missing file" `
+            -Condition ($pendingRawMissing.Found -eq $false) `
+            -Message "File not in any worktree should return Found=false"
+
+        # In-progress task (status=in-progress in v2 layout) must not be surfaced
+        $inProgressTaskId = [guid]::NewGuid().ToString()
+        $inProgressWtRoot = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-inprogress-wt-$([guid]::NewGuid().ToString().Substring(0,8))"
+        $inProgressProductDir = Join-Path $inProgressWtRoot ".bot" "workspace" "product"
+        New-Item -Path $inProgressProductDir -ItemType Directory -Force | Out-Null
+        Set-Content -Path (Join-Path $inProgressProductDir "wip-doc.md") -Value "# WIP" -Encoding UTF8
+        # task file in v2 layout with status=in-progress
+        Set-Content -Path (Join-Path $wrRunDir "task-inprogress.json") `
+            -Value (@{ id = $inProgressTaskId; name = "Running Task"; status = "in-progress"; schema_version = 2 } | ConvertTo-Json) `
+            -Encoding UTF8
+
+        $wtMapWithInProgress = @{
+            $pendingTaskId     = @{ worktree_path = $pendingWtRoot; task_name = "Pending Task"; branch_name = "task/test" }
+            $inProgressTaskId  = @{ worktree_path = $inProgressWtRoot; task_name = "Running Task"; branch_name = "task/running" }
+        }
+        Set-Content -Path (Join-Path $controlDir "worktree-map.json") `
+            -Value ($wtMapWithInProgress | ConvertTo-Json -Depth 5) -Encoding UTF8
+
+        $docsNoWip = @((Get-ProductList).docs)
+        $wipEntry = $docsNoWip | Where-Object { $_.name -eq 'wip-doc' }
+        Assert-True -Name "ProductAPI does NOT surface in-progress task artifacts" `
+            -Condition ($null -eq $wipEntry) `
+            -Message "In-progress task artifact 'wip-doc' should not appear in product list"
+
+        # No worktree-map: graceful empty result
+        Remove-Item -Path (Join-Path $controlDir "worktree-map.json") -Force -ErrorAction SilentlyContinue
+        $docsNoMap = @((Get-ProductList).docs)
+        Assert-True -Name "ProductAPI handles missing worktree-map gracefully" `
+            -Condition ($null -ne $docsNoMap) `
+            -Message "Get-ProductList should not throw when worktree-map.json is absent"
+
+        if (Test-Path $pendingWtRoot) { Remove-Item $pendingWtRoot -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $inProgressWtRoot) { Remove-Item $inProgressWtRoot -Recurse -Force -ErrorAction SilentlyContinue }
+
+        # Empty main workspace/product + pending worktree: regression for HashSet null crash (#534)
+        $emptyBotRoot   = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-empty-$([guid]::NewGuid().ToString().Substring(0,8))"
+        $emptyCtrlDir   = Join-Path $emptyBotRoot ".control"
+        $emptyTasksDir  = Join-Path $emptyBotRoot "workspace" "tasks" "workflow-runs" "wr_empty01"
+        New-Item -Path $emptyCtrlDir  -ItemType Directory -Force | Out-Null
+        New-Item -Path $emptyTasksDir -ItemType Directory -Force | Out-Null
+        # No workspace/product directory — main productDir intentionally absent
+
+        $emptyPendingWtRoot = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-empty-wt-$([guid]::NewGuid().ToString().Substring(0,8))"
+        $emptyPendingProdDir = Join-Path $emptyPendingWtRoot ".bot" "workspace" "product"
+        New-Item -Path $emptyPendingProdDir -ItemType Directory -Force | Out-Null
+        Set-Content -Path (Join-Path $emptyPendingProdDir "fresh-spec.md") -Value "# Fresh Spec" -Encoding UTF8
+
+        $emptyTaskId = [guid]::NewGuid().ToString()
+        Set-Content -Path (Join-Path $emptyTasksDir "task-empty.json") `
+            -Value (@{ id = $emptyTaskId; name = "Empty Task"; status = "needs-review"; schema_version = 2 } | ConvertTo-Json) `
+            -Encoding UTF8
+        $emptyWtMap = @{ $emptyTaskId = @{ worktree_path = $emptyPendingWtRoot; task_name = "Empty Task"; branch_name = "task/empty" } }
+        Set-Content -Path (Join-Path $emptyCtrlDir "worktree-map.json") `
+            -Value ($emptyWtMap | ConvertTo-Json -Depth 5) -Encoding UTF8
+
+        Initialize-ProductAPI -BotRoot $emptyBotRoot -ControlDir $emptyCtrlDir
+        $emptyDocs = $null
+        $emptyListError = $null
+        try { $emptyDocs = @((Get-ProductList).docs) } catch { $emptyListError = $_ }
+
+        Assert-True -Name "ProductAPI does not crash when main workspace/product is absent (HashSet null guard)" `
+            -Condition ($null -eq $emptyListError) `
+            -Message "Get-ProductList threw when main productDir absent: $emptyListError"
+        $freshEntry = if ($emptyDocs) { $emptyDocs | Where-Object { $_.name -eq 'fresh-spec' } } else { $null }
+        Assert-True -Name "ProductAPI surfaces pending artifact when main workspace/product is absent" `
+            -Condition ($null -ne $freshEntry -and $freshEntry.pending_review -eq $true) `
+            -Message "Expected 'fresh-spec' with pending_review=true when main productDir absent"
+
+        if (Test-Path $emptyBotRoot)       { Remove-Item $emptyBotRoot       -Recurse -Force -ErrorAction SilentlyContinue }
+        if (Test-Path $emptyPendingWtRoot) { Remove-Item $emptyPendingWtRoot -Recurse -Force -ErrorAction SilentlyContinue }
+
+        # Restore module to original test fixture for subsequent tests
+        Initialize-ProductAPI -BotRoot $productBotRoot -ControlDir $controlDir
 
         # ═════════════════════════════════════════════════════════════════
         # Get-WorkflowStatus — script-phase probe + process-type filter

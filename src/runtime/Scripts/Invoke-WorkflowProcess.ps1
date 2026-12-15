@@ -130,6 +130,10 @@ function Initialize-DotbotTaskWorktreeForProcess {
     $wtInfo = Get-TaskWorktreeInfo -TaskId $Task.id -BotRoot $BotRoot
     if ($wtInfo -and (Test-Path $wtInfo.worktree_path)) {
         Write-Status "Using worktree: $($wtInfo.worktree_path)" -Type Info
+        if (-not [string]::IsNullOrWhiteSpace($BaseBranch) -and $wtInfo.base_branch -ne $BaseBranch) {
+            Write-Status "Reconciling recorded base '$($wtInfo.base_branch)' to '$BaseBranch' for reused worktree" -Type Info
+            Update-TaskWorktreeBaseBranch -TaskId $Task.id -BaseBranch $BaseBranch -BotRoot $BotRoot
+        }
         return @{
             skipped       = $false
             worktree_path = $wtInfo.worktree_path
@@ -138,7 +142,7 @@ function Initialize-DotbotTaskWorktreeForProcess {
         }
     }
 
-    $guardArgs = @{ ProjectRoot = $ProjectRoot }
+    $guardArgs = @{ ProjectRoot = $ProjectRoot; BotRoot = $BotRoot }
     if (-not [string]::IsNullOrWhiteSpace($BaseBranch)) { $guardArgs.BranchName = $BaseBranch }
     try { Assert-OnBaseBranch @guardArgs | Out-Null } catch {
         Write-Status "Branch guard warning: $($_.Exception.Message)" -Type Warn
@@ -710,8 +714,32 @@ function Test-TaskOutput {
         $taskOutputsDir = if ($Task -is [System.Collections.IDictionary]) { $Task['required_outputs_dir'] } else { $Task.required_outputs_dir }
     }
     if ($taskOutputs) {
+        # Output entries may be a bare filename ("x.md"), a repo-rooted path
+        # (".bot/workspace/product/x.md" — e.g. emitted by the deep-research
+        # generator), or an absolute path. $ProductDir is already
+        # <botroot>/workspace/product, so naively Join-Path'ing a rooted entry
+        # double-joins (PowerShell only defers to the 2nd arg when it is
+        # drive-absolute) and validation always fails. Normalise first.
+        $projectRoot = Split-Path -Parent $BotRoot
         foreach ($f in $taskOutputs) {
-            if (-not (Test-Path (Join-Path $ProductDir $f))) {
+            $entry = ([string]$f -replace '\\', '/').Trim()
+            if ([string]::IsNullOrWhiteSpace($entry)) { continue }
+            # IsPathFullyQualified is the cross-platform "truly absolute" test:
+            # on Windows "C:/x" and "//host/x" are fully qualified but a bare "/x"
+            # is only drive-relative (correctly treated as relative here); on
+            # Linux/macOS "/tmp/x" is fully qualified. This avoids [IO.Path]::
+            # IsPathRooted, which treats a bare leading "/" as rooted on Windows.
+            $target = if ([System.IO.Path]::IsPathFullyQualified($entry)) {
+                $entry
+            } elseif ($entry -match '^\.bot/') {
+                Join-Path $projectRoot $entry
+            } else {
+                Join-Path $ProductDir ($entry.TrimStart('/'))
+            }
+            # -LiteralPath: task-authored entries are untrusted; without it a
+            # filename containing [ ] would be treated as a wildcard (mis-validated),
+            # and it avoids a wildcard/existence probe on a crafted entry.
+            if (-not (Test-Path -LiteralPath $target)) {
                 return "Task output not produced: $f"
             }
         }
@@ -744,7 +772,19 @@ function Test-TaskOutput {
         if ($BaselineCount -ge 0) {
             $delta = $fileCount - $BaselineCount
             if ($delta -lt $minCount) {
-                return "Task output directory '$taskOutputsDir' produced $delta new file(s), expected at least $minCount"
+                # Resume-after-approval: on a resumed run the worktree already
+                # holds the artifact from the prior run, so the agent correctly
+                # calls task_set_status(done) without re-writing files that
+                # already exist — delta is 0 even though the required output is
+                # present and correct. For non-tasks/ outputs, fall back to the
+                # absolute file count: if the required files are already there
+                # (absolute count >= min), pass. tasks/ outputs keep strict
+                # delta enforcement because manifest pre-creation makes the
+                # absolute count always look satisfied, leaving delta the only
+                # meaningful signal.
+                if ($isTasksOutput -or $fileCount -lt $minCount) {
+                    return "Task output directory '$taskOutputsDir' produced $delta new file(s), expected at least $minCount"
+                }
             }
         } elseif ($fileCount -lt $minCount) {
             return "Task output directory '$taskOutputsDir' has $fileCount file(s), expected at least $minCount"
@@ -801,7 +841,12 @@ function Invoke-TaskClarificationLoopIfPresent {
         [string]$ModelName,
         [bool]$ShowDebug,
         [bool]$ShowVerbose,
-        [string]$PermissionMode
+        [string]$PermissionMode,
+        # Canonical project .bot root for process-registry writes (proc-*.json).
+        # Distinct from $BotRoot above, which is worktree-scoped (used for the
+        # answers-file path) — process state must never resolve through the
+        # worktree's transient .control junction (#612).
+        [string]$ProcessBotRoot
     )
     $questionsPath = Join-Path $ProductDir "clarification-questions.json"
     if (-not (Test-Path $questionsPath)) { return $null }
@@ -822,7 +867,7 @@ function Invoke-TaskClarificationLoopIfPresent {
         $PD.status = 'running'
         $PD.pending_questions = $null
         $PD.heartbeat_status = "Running task: $TaskName"
-        Write-ProcessFile -Id $Id -Data $PD
+        Write-ProcessFile -Id $Id -Data $PD -BotRoot $ProcessBotRoot
     }
 
     $questionsData = $null
@@ -863,14 +908,14 @@ function Invoke-TaskClarificationLoopIfPresent {
     $ProcessData.product_dir = $ProductDir
     $ProcessData.answers_path = $answersPath
     $ProcessData.heartbeat_status = "Waiting for answers (task: $($Task.name))"
-    Write-ProcessFile -Id $ProcId -Data $ProcessData
+    Write-ProcessFile -Id $ProcId -Data $ProcessData -BotRoot $ProcessBotRoot
 
     while (-not (Test-Path $answersPath)) {
-        if (Test-ProcessStopSignal -Id $ProcId) {
+        if (Test-ProcessStopSignal -Id $ProcId -BotRoot $ProcessBotRoot) {
             $ProcessData.status = 'stopped'
             $ProcessData.failed_at = (Get-Date).ToUniversalTime().ToString("o")
             $ProcessData.pending_questions = $null
-            Write-ProcessFile -Id $ProcId -Data $ProcessData
+            Write-ProcessFile -Id $ProcId -Data $ProcessData -BotRoot $ProcessBotRoot
             return "Process stopped by user during clarification wait"
         }
         Start-Sleep -Seconds 2
@@ -937,15 +982,20 @@ function Invoke-TaskClarificationLoopIfPresent {
             Set-Content -Path $summaryPath -Value $newSummary -NoNewline
         }
 
-        # Forward slashes for cross-platform Join-Path safety (PostScriptRunner.psm1
-        # uses the same normalisation — Windows accepts either separator, Unix does not).
-        $adjustPromptPath = Join-Path $BotRoot "recipes/includes/adjust-after-answers.md"
-        if (-not (Test-Path $adjustPromptPath)) {
-            # Escalate via the postScriptFailed path so the worktree merge is
-            # blocked. Without the adjust prompt the answers cannot be applied
-            # to artifacts; merging would be incorrect.
+        # Resolve the adjust-after-answers recipe through the canonical content
+        # resolver (project .bot/content/recipes -> user -> $DOTBOT_HOME/content
+        # /recipes). A hardcoded "$BotRoot/recipes/..." never resolves: content
+        # install never populates a .bot/recipes tree (the worktree recipe-link is
+        # gated on that same non-existent dir), so inside a task worktree the file
+        # was always missing and the apply-answers step wrongly escalated.
+        $adjustPromptPath = Resolve-DotbotContent -BotRoot $BotRoot -Type recipes -Name 'includes/adjust-after-answers.md'
+        if (-not $adjustPromptPath) {
+            # Only reachable when the recipe is absent from every content tier —
+            # i.e. a broken framework install, which no operator "needs-input"
+            # answer can fix. Fail loud with a clear message rather than parking
+            # the task in needs-input (and never silently skip the adjust pass).
             Reset-ClarificationState -PD $ProcessData -Id $ProcId -TaskName $Task.name
-            return "Adjust prompt not found at $adjustPromptPath — cannot apply clarification answers"
+            return "Adjust-after-answers recipe not found in project or framework content (content/recipes/includes/adjust-after-answers.md) — framework install may be broken."
         }
         $adjustContent = Get-Content $adjustPromptPath -Raw
         $adjustPrompt = @"
@@ -1077,8 +1127,8 @@ if (Test-Path $standardsDir) {
     $standardsList = if ($standardsFiles) { "- " + ($standardsFiles -join "`n- ") } else { "No standards files found." }
 }
 $productDir = Join-Path (Join-Path $botRoot 'workspace') 'product'
-$productMission = if (Test-Path (Join-Path $productDir "mission.md")) { "Read the product mission and context from: .bot/workspace/product/mission.md" } else { "No product mission file found." }
-$entityModel = if (Test-Path (Join-Path $productDir "entity-model.md")) { "Read the entity model design from: .bot/workspace/product/entity-model.md" } else { "No entity model file found." }
+$productMission = if (Test-Path -LiteralPath (Join-Path $productDir "mission.md")) { "Read the product mission and context from: .bot/workspace/product/mission.md" } else { "No product mission file found." }
+$entityModel = if (Test-Path -LiteralPath (Join-Path $productDir "entity-model.md")) { "Read the entity model design from: .bot/workspace/product/entity-model.md" } else { "No entity model file found." }
 
 # Dotbot.Task carries post-task hooks; Dotbot.Executor owns non-prompt
 # task execution.
@@ -1198,6 +1248,9 @@ if ($LASTEXITCODE -ne 0) {
 $processData.status = 'running'
 Write-ProcessFile -Id $procId -Data $processData
 
+$operatorBranch = (git -C $projectRoot symbolic-ref --quiet --short HEAD 2>$null) -as [string]
+$operatorBranch = if ($operatorBranch) { $operatorBranch.Trim() } else { '' }
+
 $integrationBranch = $null
 $resolvedBase = $null
 if ($RunId) {
@@ -1205,6 +1258,12 @@ if ($RunId) {
     if (-not $resolvedBase) {
         Write-ProcessActivity -Id $procId -ActivityType "text" -Message "No base branch yet (unborn repo); skipping integration branch — first task uses an orphan worktree."
     } else {
+        if ($operatorBranch -and $operatorBranch -ne $resolvedBase) {
+            Write-Status "You are on '$operatorBranch' but the configured base is '$resolvedBase'; the integration branch will be created from '$resolvedBase'." -Type Warn
+            Write-Status "To base the run on your current branch, set git.base_branch to '$operatorBranch' in .bot/.control/settings.json." -Type Info
+            Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Checked-out branch '$operatorBranch' differs from the configured base '$resolvedBase'; the integration branch is cut from '$resolvedBase'. Set git.base_branch in .bot/.control/settings.json to change it."
+        }
+
         $integrationSlug  = ConvertTo-WorktreeSlug -Text $WorkflowName
         $integrationShort = Get-ShortId -Id $RunId
         $integrationBranch = Get-WorktreeBranchName -Slug $integrationSlug -ShortId $integrationShort
@@ -1218,6 +1277,11 @@ if ($RunId) {
         Write-Status "Integration branch: $integrationBranch (off $resolvedBase)" -Type Info
         Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Integration branch $integrationBranch created off $resolvedBase; tasks will squash-merge into it."
     }
+}
+
+$baseBranchGuardArgs = @{ ProjectRoot = $projectRoot; BotRoot = $botRoot }
+if (-not [string]::IsNullOrWhiteSpace($integrationBranch)) {
+    $baseBranchGuardArgs.BranchName = $integrationBranch
 }
 
 $loopIteration = 0
@@ -1386,7 +1450,8 @@ try {
         # --- Multi-slot claim guard ---
         # When running with -Slot (concurrent workflow processes), another slot may
         # have claimed this task between our Get-NextWorkflowTask and this point.
-        # Only needed for prompt tasks — non-prompt tasks are guarded by the slot 0 check above.
+        # Only needed for prompt tasks — non-prompt tasks have their own claim guard
+        # before worktree creation below.
         if ($Slot -ge 0 -and $taskTypeCheck -eq 'prompt') {
             $claimOk = $false
             for ($claimAttempt = 0; $claimAttempt -lt 5; $claimAttempt++) {
@@ -1485,6 +1550,57 @@ try {
             Write-Status "Auto-dispatching $taskTypeVal task: $($task.name)" -Type Process
             Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Auto-dispatch $taskTypeVal task: $($task.name)"
 
+            # --- Non-prompt task claim guard (before worktree) ---
+            # Unconditional (no $Slot guard): covers standalone runners (Slot = null/0)
+            # AND multi-slot runners on slot 0. The prompt-task guard above is $Slot-gated
+            # because prompt concurrency only occurs in multi-slot mode; non-prompt races
+            # also occur between standalone processes sharing the same task pool.
+            $claimOk = $false
+            $claimAttemptsMade = 0
+            for ($claimAttempt = 0; $claimAttempt -lt 5; $claimAttempt++) {
+                $claimAttemptsMade++
+                try {
+                    $claimResult = $null
+                    if ($task.status -notin @('todo', 'needs-input', 'in-progress')) {
+                        throw "Cannot dispatch non-prompt task '$($task.id)' from status '$($task.status)'"
+                    }
+                    if ($task.status -ne 'in-progress') {
+                        $claimResult = Invoke-TaskMarkInProgress -Arguments @{ task_id = $task.id }
+                    }
+                    if ($claimResult -and -not $claimResult.success) {
+                        $errMsg = if ($claimResult.message) { $claimResult.message } else { "HTTP $($claimResult.status_code)" }
+                        throw "Claim failed: $errMsg"
+                    }
+                    if ($claimResult -and $claimResult.body -and $claimResult.body.no_op) {
+                        throw "Task already claimed"
+                    }
+                    if ($claimResult) { $task.status = 'in-progress' }
+                    $claimOk = $true
+                    break
+                } catch {
+                    $errMsg = $_.Exception.Message
+                    if ($errMsg -notmatch 'already claimed|Claim failed') {
+                        Write-Status "Fatal error claiming task $($task.id): $errMsg" -Type Error
+                        throw
+                    }
+                    Write-Diag "Task $($task.id) claimed by another runner, retrying ($taskTypeVal)..."
+                    Start-Sleep -Milliseconds 200
+                    # Break unconditionally — outer loop re-fetches and re-processes the next
+                    # task with full task_gen/prompt_template recovery. Fetching here is dead
+                    # code (result discarded on break) and opens a small race window.
+                    break
+                }
+            }
+            if (-not $claimOk) {
+                Write-Status "Could not claim a $taskTypeVal task after $claimAttemptsMade attempts" -Type Warn
+                Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Could not claim $taskTypeVal task after $claimAttemptsMade attempts"
+                if ($Continue) { Start-Sleep -Seconds 2; continue } else { break }
+            }
+            # Task may have been replaced during claim retry; re-sync process metadata.
+            $processData.task_id = $task.id
+            $processData.task_name = $task.name
+            $env:DOTBOT_CURRENT_TASK_ID = $task.id
+
             $worktreePath = $null
             $branchName = $null
             $worktreeSetup = Initialize-DotbotTaskWorktreeForProcess -Task $task `
@@ -1495,9 +1611,6 @@ try {
             }
             $executionBotRoot = Join-Path $worktreePath ".bot"
             $executionProductDir = Join-Path (Join-Path $executionBotRoot 'workspace') 'product'
-
-            # Mark in-progress
-            Set-TaskInProgressForExecutorDispatch -Task $task
 
             $typeSuccess = $false
             $typeError = $null
@@ -1611,11 +1724,13 @@ try {
             }
 
             if ($typeSuccess) {
-                Write-Status "Merging task branch to main..." -Type Process
-                $mergeResult = Complete-TaskWorktree -TaskId $task.id -ProjectRoot $projectRoot -BotRoot $botRoot
+                $mergeTargetLabel = if ($integrationBranch) { $integrationBranch } else { 'main' }
+                Write-Status "Merging task branch to $mergeTargetLabel..." -Type Process
+                $mergeResult = Complete-TaskWorktree -TaskId $task.id -ProjectRoot $projectRoot -BotRoot $botRoot `
+                    -BaseBranch $integrationBranch -SkipRemotePush:($null -ne $integrationBranch)
                 if ($mergeResult.success) {
                     Write-Status "Merged: $($mergeResult.message)" -Type Complete
-                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Squash-merged to main: $($task.name)"
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Squash-merged to ${mergeTargetLabel}: $($task.name)"
                     if ($mergeResult.push_result.attempted) {
                         if ($mergeResult.push_result.success) {
                             Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Pushed to remote: $($task.name)"
@@ -1665,17 +1780,20 @@ try {
                 } catch { Write-BotLog -Level Debug -Message "Session operation failed" -Exception $_ }
 
                 if ($worktreePath) {
+                    $failedTip = if ($branchName) { git -C $projectRoot rev-parse --short $branchName 2>$null } else { $null }
                     try {
                         Remove-Junctions -WorktreePath $worktreePath -ErrorOnFailure $false | Out-Null
                         git -C $projectRoot worktree remove $worktreePath --force 2>$null
-                        if ($branchName) { git -C $projectRoot branch -D $branchName 2>$null }
                     } finally {
                         Invoke-WorktreeMapLocked -BotRoot $botRoot -Action {
                             $cleanupMap = Read-WorktreeMap -BotRoot $botRoot
                             $cleanupMap.Remove($task.id)
                             Write-WorktreeMap -Map $cleanupMap -BotRoot $botRoot
                         }
-                        try { Assert-OnBaseBranch -ProjectRoot $projectRoot | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                        try { Assert-OnBaseBranch @baseBranchGuardArgs | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                    }
+                    if ($branchName) {
+                        Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Branch $branchName preserved at $failedTip — inspect with: git log $branchName"
                     }
                 }
 
@@ -1873,10 +1991,10 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
             if ($attemptNumber -gt 1) {
                 Write-Status "Retry attempt $attemptNumber of $maxRetriesPerTask" -Type Warn
             }
-            if (Test-ProcessStopSignal -Id $procId) {
+            if (Test-ProcessStopSignal -Id $procId -BotRoot $botRoot) {
                 $processData.status = 'stopped'
                 $processData.failed_at = (Get-Date).ToUniversalTime().ToString("o")
-                Write-ProcessFile -Id $procId -Data $processData
+                Write-ProcessFile -Id $procId -Data $processData -BotRoot $botRoot
                 break
             }
 
@@ -1925,7 +2043,7 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
 
             # Update heartbeat
             $processData.last_heartbeat = (Get-Date).ToUniversalTime().ToString("o")
-            Write-ProcessFile -Id $procId -Data $processData
+            Write-ProcessFile -Id $procId -Data $processData -BotRoot $botRoot
 
             # Check completion
             $completionCheck = Test-TaskCompletion -TaskId $task.id
@@ -1954,12 +2072,19 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
             # Task not completed - log diagnostic to help distinguish failure modes.
             $stillInProgress = $false
             $nowNeedsInput   = $false
+            $doneHookBlock   = $null
             try {
                 $currentTask = Get-WorkflowTaskContent -Task $task -RunDir $runDir
                 if ($currentTask -and $currentTask.Content) {
                     $currentStatus = [string]$currentTask.Content.status
                     $stillInProgress = ($currentStatus -eq 'in-progress')
                     $nowNeedsInput = ($currentStatus -eq 'needs-input')
+                    # Breadcrumb left by the transition layer when a verify hook
+                    # aborted this task's done-transition (e.g. privacy scan).
+                    $ext = $currentTask.Content.extensions
+                    if ($ext -and $ext.runner -and $ext.runner.done_transition_block) {
+                        $doneHookBlock = $ext.runner.done_transition_block
+                    }
                 }
             } catch { Write-BotLog -Level Debug -Message "Failed to parse data" -Exception $_ }
 
@@ -1969,6 +2094,28 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
             if ($nowNeedsInput) {
                 Write-Status "Task paused for human input: $($task.name)" -Type Info
                 Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Task '$($task.name)' paused — waiting for human input (needs-input)"
+                $taskParked = $true
+                break
+            }
+
+            # A verify hook (e.g. privacy scan) blocked the done-transition: park to
+            # needs-input so the operator fixes the flagged content, instead of
+            # burning retries and mislabeling a done task skipped(max-retries).
+            # Checked before the harness-error classification so this definitive
+            # on-disk signal isn't pre-empted by heuristic text matching.
+            if ($doneHookBlock) {
+                $hookName = [string]$doneHookBlock.hook
+                $hookMsg  = [string]$doneHookBlock.message
+                # Defensive cap (breadcrumb is already truncated at the source) so an
+                # oversized hook message can't bloat the task record / handoff — mirrors AuthError.
+                if ($hookMsg.Length -gt 1000) { $hookMsg = $hookMsg.Substring(0, 1000) + " … [truncated, showing 1000 of $($hookMsg.Length) chars]" }
+                $blockContext = "The done-transition was blocked by verify hook '$hookName': $hookMsg`nThe task's declared work may already be complete — resolve the flagged content (e.g. redact absolute local paths from the committed artifact), then re-run or approve. The retry budget was not consumed."
+                Write-Status "Done-transition blocked by verify hook — parking for operator: $($task.name)" -Type Warn
+                Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Task '$($task.name)' parked (needs-input): verify hook '$hookName' blocked the done-transition"
+                Set-WorkflowTaskNeedsInput -Task $task -RunDir $runDir `
+                    -QuestionId "verify-hook-block-$($task.id)" `
+                    -Question "Verify hook blocked completion of '$($task.name)'" `
+                    -Context $blockContext | Out-Null
                 $taskParked = $true
                 break
             }
@@ -2051,7 +2198,8 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
                 -ProductDir $executionProductDir -ProcessData $processData -ProcId $procId `
                 -ProjectRoot $worktreePath `
                 -ModelName $modelTier -ShowDebug $ShowDebug `
-                -ShowVerbose $ShowVerbose -PermissionMode $permissionMode
+                -ShowVerbose $ShowVerbose -PermissionMode $permissionMode `
+                -ProcessBotRoot $botRoot
             if ($clarErr) {
                 $taskSuccess = $false
                 $postScriptFailed = $true
@@ -2156,13 +2304,15 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
         } elseif ($taskSuccess) {
             $mergeCompleted = $true
 
-            # Squash-merge task branch to main
+            # Squash-merge task branch to main (or the run's integration branch)
             if ($worktreePath) {
-                Write-Status "Merging task branch to main..." -Type Process
-                $mergeResult = Complete-TaskWorktree -TaskId $task.id -ProjectRoot $projectRoot -BotRoot $botRoot
+                $mergeTargetLabel = if ($integrationBranch) { $integrationBranch } else { 'main' }
+                Write-Status "Merging task branch to $mergeTargetLabel..." -Type Process
+                $mergeResult = Complete-TaskWorktree -TaskId $task.id -ProjectRoot $projectRoot -BotRoot $botRoot `
+                    -BaseBranch $integrationBranch -SkipRemotePush:($null -ne $integrationBranch)
                 if ($mergeResult.success) {
                     Write-Status "Merged: $($mergeResult.message)" -Type Complete
-                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Squash-merged to main: $($task.name)"
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Squash-merged to ${mergeTargetLabel}: $($task.name)"
                     if ($mergeResult.push_result.attempted) {
                         if ($mergeResult.push_result.success) {
                             Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Pushed to remote: $($task.name)"
@@ -2243,24 +2393,32 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
             }
         } elseif ($taskTerminal) {
             # Issue #318: task settled into a terminal state other than done
-            # (skipped/cancelled/split). Clean up the worktree without
+            # (failed/skipped/cancelled/split). Clean up the worktree without
             # squash-merging — the work is intentionally abandoned (intentional
             # skip) or the agent already produced child tasks (split). Do NOT
-            # bump consecutive_failures — these are not failures.
+            # bump consecutive_failures — these are not failures. A 'failed'
+            # terminal keeps its branch so committed work stays recoverable.
             Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Task ended in terminal state '$taskTerminalState': $($task.name) — cleaning worktree, no merge"
             if ($worktreePath) {
                 Write-Status "Cleaning up worktree for $taskTerminalState task..." -Type Info
+                $preserveTerminalBranch = ($taskTerminalState -eq 'failed')
+                $failedTip = if ($preserveTerminalBranch -and $branchName) { git -C $projectRoot rev-parse --short $branchName 2>$null } else { $null }
                 try {
                     Remove-Junctions -WorktreePath $worktreePath -ErrorOnFailure $false | Out-Null
                     git -C $projectRoot worktree remove $worktreePath --force 2>$null
-                    git -C $projectRoot branch -D $branchName 2>$null
+                    if (-not $preserveTerminalBranch) {
+                        git -C $projectRoot branch -D $branchName 2>$null
+                    }
                 } finally {
                     Invoke-WorktreeMapLocked -BotRoot $botRoot -Action {
                         $cleanupMap = Read-WorktreeMap -BotRoot $botRoot
                         $cleanupMap.Remove($task.id)
                         Write-WorktreeMap -Map $cleanupMap -BotRoot $botRoot
                     }
-                    try { Assert-OnBaseBranch -ProjectRoot $projectRoot | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                    try { Assert-OnBaseBranch @baseBranchGuardArgs | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                }
+                if ($preserveTerminalBranch -and $branchName) {
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Branch $branchName preserved at $failedTip — inspect with: git log $branchName"
                 }
             }
             $processData.heartbeat_status = "Terminal ($taskTerminalState): $($task.name)"
@@ -2268,13 +2426,13 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
         } else {
             Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Task failed: $($task.name)"
 
-            # Clean up worktree for failed/skipped tasks
+            # Clean up the worktree for failed/skipped tasks; the task branch is preserved.
             if ($worktreePath) {
                 Write-Status "Cleaning up worktree for failed task..." -Type Info
+                $failedTip = if ($branchName) { git -C $projectRoot rev-parse --short $branchName 2>$null } else { $null }
                 try {
                     Remove-Junctions -WorktreePath $worktreePath -ErrorOnFailure $false | Out-Null
                     git -C $projectRoot worktree remove $worktreePath --force 2>$null
-                    git -C $projectRoot branch -D $branchName 2>$null
                 } finally {
                     # Map removal always runs even if junction/worktree cleanup throws (Fix: inconsistent registry)
                     Invoke-WorktreeMapLocked -BotRoot $botRoot -Action {
@@ -2283,7 +2441,10 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
                         Write-WorktreeMap -Map $cleanupMap -BotRoot $botRoot
                     }
                     # Re-assert base branch after failed-task cleanup (Fix: wrong-branch merge)
-                    try { Assert-OnBaseBranch -ProjectRoot $projectRoot | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                    try { Assert-OnBaseBranch @baseBranchGuardArgs | Out-Null } catch { Write-BotLog -Level Warn -Message "Task operation failed" -Exception $_ }
+                }
+                if ($branchName) {
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Branch $branchName preserved at $failedTip — inspect with: git log $branchName"
                 }
             }
 
@@ -2428,23 +2589,34 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
     }
 
     if ($integrationBranch) {
-        try {
-            $integrationRemote = git -C $projectRoot remote get-url origin 2>$null
-            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($integrationRemote)) {
-                $pushOutput = git -C $projectRoot push -u origin $integrationBranch 2>&1
-                if ($LASTEXITCODE -eq 0) {
-                    Write-Status "Integration branch pushed: $integrationBranch" -Type Complete
-                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Integration branch $integrationBranch pushed to $($integrationRemote.Trim()). Open a PR into $resolvedBase."
+        $integrationAhead = 1
+        $integrationAheadOut = git -C $projectRoot rev-list --count "$resolvedBase..$integrationBranch" 2>$null
+        if ($LASTEXITCODE -eq 0 -and "$integrationAheadOut".Trim() -match '^\d+$') {
+            $integrationAhead = [int]"$integrationAheadOut".Trim()
+        }
+
+        if ($integrationAhead -gt 0) {
+            try {
+                $integrationRemote = git -C $projectRoot remote get-url origin 2>$null
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($integrationRemote)) {
+                    $pushOutput = git -C $projectRoot push -u origin $integrationBranch 2>&1
+                    if ($LASTEXITCODE -eq 0) {
+                        Write-Status "Integration branch pushed: $integrationBranch" -Type Complete
+                        Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Integration branch $integrationBranch pushed to $($integrationRemote.Trim()). Open a PR into $resolvedBase."
+                    } else {
+                        $pushError = ($pushOutput | Out-String).Trim()
+                        Write-Status "Integration branch push failed; branch preserved locally." -Type Warn
+                        Write-ProcessActivity -Id $procId -ActivityType "error" -Message "Failed to push integration branch $integrationBranch (preserved locally): $pushError. Push manually with: git push -u origin $integrationBranch"
+                    }
                 } else {
-                    $pushError = ($pushOutput | Out-String).Trim()
-                    Write-Status "Integration branch push failed; branch preserved locally." -Type Warn
-                    Write-ProcessActivity -Id $procId -ActivityType "error" -Message "Failed to push integration branch $integrationBranch (preserved locally): $pushError. Push manually with: git push -u origin $integrationBranch"
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "No remote configured; integration branch $integrationBranch preserved locally. Push it and open a PR into $resolvedBase when ready."
                 }
-            } else {
-                Write-ProcessActivity -Id $procId -ActivityType "text" -Message "No remote configured; integration branch $integrationBranch preserved locally. Push it and open a PR into $resolvedBase when ready."
+            } catch {
+                Write-ProcessActivity -Id $procId -ActivityType "error" -Message "Integration branch push step failed (branch $integrationBranch preserved locally): $($_.Exception.Message)"
             }
-        } catch {
-            Write-ProcessActivity -Id $procId -ActivityType "error" -Message "Integration branch push step failed (branch $integrationBranch preserved locally): $($_.Exception.Message)"
+        } else {
+            Write-Status "Integration branch $integrationBranch has no commits over $resolvedBase; not pushed." -Type Info
+            Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Integration branch $integrationBranch has no commits over $resolvedBase; not pushed."
         }
 
         if ($resolvedBase) {
@@ -2455,6 +2627,46 @@ Work on this task autonomously. When complete, ensure you call ``task_set_status
                 }
             } catch {
                 Write-BotLog -Level Warn -Message "Failed to restore working copy to base branch '$resolvedBase'" -Exception $_
+            }
+        }
+
+        if ($integrationAhead -eq 0) {
+            $integrationStillTargeted = $true
+            try {
+                $runWorktreeMap = Read-WorktreeMap -BotRoot $botRoot
+                $integrationStillTargeted = $false
+                foreach ($mapKey in @($runWorktreeMap.Keys)) {
+                    if ([string]$runWorktreeMap[$mapKey].base_branch -eq $integrationBranch) {
+                        $integrationStillTargeted = $true
+                        break
+                    }
+                }
+            } catch {
+                Write-BotLog -Level Warn -Message "Could not read the worktree map before reaping $integrationBranch; keeping the branch" -Exception $_
+                $integrationStillTargeted = $true
+            }
+
+            if ($integrationStillTargeted) {
+                Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Integration branch $integrationBranch kept — a retained worktree still merges into it."
+            } else {
+                $integrationDeleteOut = git -C $projectRoot branch -d $integrationBranch 2>&1
+                if ($LASTEXITCODE -eq 0) {
+                    Write-ProcessActivity -Id $procId -ActivityType "text" -Message "Empty integration branch $integrationBranch removed (no commits over $resolvedBase)."
+                } else {
+                    Write-BotLog -Level Warn -Message "Could not remove empty integration branch $integrationBranch : $(($integrationDeleteOut | Out-String).Trim())"
+                }
+            }
+        }
+    }
+
+    if ($operatorBranch) {
+        $endBranch = (git -C $projectRoot rev-parse --abbrev-ref HEAD 2>$null) -as [string]
+        $endBranch = if ($endBranch) { $endBranch.Trim() } else { '' }
+        if ($endBranch -ne $operatorBranch) {
+            $restoreOutput = git -C $projectRoot checkout $operatorBranch 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+                Write-Status "Could not return to '$operatorBranch'; left on '$endBranch'." -Type Warn
+                Write-ProcessActivity -Id $procId -ActivityType "error" -Message "Failed to restore the starting branch '$operatorBranch' (left on '$endBranch'): $($restoreOutput.Trim())"
             }
         }
     }

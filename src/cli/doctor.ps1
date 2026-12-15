@@ -11,6 +11,7 @@
 .PARAMETER BotRoot
     Path to the .bot directory (default: ./.bot)
 #>
+[CmdletBinding()]
 param(
     [string]$BotRoot = (Join-Path (Get-Location) ".bot")
 )
@@ -24,6 +25,11 @@ if (-not (Test-Path $PlatformFunctionsModule)) {
     exit 1
 }
 Import-Module $PlatformFunctionsModule -Force -ErrorAction Stop
+
+# Dotbot.Core provides Resolve-DotbotExternalCommand (split-PATH detection).
+if (-not (Get-Module Dotbot.Core)) {
+    Import-Module (Join-Path $PSScriptRoot ".." "runtime" "Modules" "Dotbot.Core" "Dotbot.Core.psm1") -DisableNameChecking -Global
+}
 
 # Dotbot.Theme is optional here — it lights up the summary grid and separators.
 # If a project ships without it (e.g. doctor invoked before .bot is fully
@@ -77,28 +83,52 @@ if (-not (Test-Path $BotRoot)) {
 
 Write-DotbotSection -Title "DEPENDENCIES"
 
+# Emits the Warn + fix guidance for a dependency that is registered in the
+# Machine/User registry PATH but missing from this process PATH. Doctor
+# diagnoses the split instead of repairing it - repairing here would erase
+# the very condition being reported.
+function Write-SplitPathCheck {
+    param([string]$Label, [hashtable]$Resolution)
+    Write-Check $Label "found via $($Resolution.Scope) PATH but missing from this process PATH (split PATH detected)" Warn
+    Write-DotbotCommand "Fix this session:  `$env:PATH += ';$($Resolution.Directory)'"
+    Write-DotbotCommand "Fix permanently:   restart your terminal (or the app that launched it) so it re-merges the $($Resolution.Scope) PATH"
+}
+
 # git
-if (Get-Command git -ErrorAction SilentlyContinue) {
+$gitRes = Resolve-DotbotExternalCommand -Name 'git'
+if ($gitRes.Found -and $gitRes.Scope -eq 'Process') {
     Write-Check "git" "found" Pass
+} elseif ($gitRes.Found) {
+    Write-SplitPathCheck -Label "git" -Resolution $gitRes
 } else {
-    Write-Check "git" "not found on PATH" Fail
+    Write-Check "git" "not found in process, Machine, or User PATH" Fail
 }
 
 # Provider CLI (claude, codex, Antigravity's agy, OpenCode, or GitHub Copilot CLI)
 $providerFound = $false
 foreach ($exe in @('claude', 'claude.exe', 'codex', 'codex.exe', 'agy', 'agy.exe', 'opencode', 'opencode.exe', 'copilot', 'copilot.exe')) {
-    if (Get-Command $exe -ErrorAction SilentlyContinue) {
+    $provRes = Resolve-DotbotExternalCommand -Name $exe
+    if (-not $provRes.Found) { continue }
+    if ($provRes.Scope -eq 'Process') {
         Write-Check "Provider CLI" "$exe found" Pass
-        $providerFound = $true
-        break
+    } else {
+        Write-SplitPathCheck -Label "Provider CLI ($exe)" -Resolution $provRes
     }
-}
-if (-not $providerFound -and (Get-Command gh -ErrorAction SilentlyContinue)) {
-    Write-Check "Provider CLI" "gh found (can run preview 'gh copilot')" Pass
     $providerFound = $true
+    break
 }
 if (-not $providerFound) {
-    Write-Check "Provider CLI" "no provider CLI found (claude/codex/agy/opencode/copilot)" Fail
+    $ghRes = Resolve-DotbotExternalCommand -Name 'gh'
+    if ($ghRes.Found -and $ghRes.Scope -eq 'Process') {
+        Write-Check "Provider CLI" "gh found (can run preview 'gh copilot')" Pass
+        $providerFound = $true
+    } elseif ($ghRes.Found) {
+        Write-SplitPathCheck -Label "Provider CLI (gh)" -Resolution $ghRes
+        $providerFound = $true
+    }
+}
+if (-not $providerFound) {
+    Write-Check "Provider CLI" "no provider CLI found (claude/codex/agy/opencode/copilot) in process, Machine, or User PATH" Fail
 }
 
 Write-BlankLine
@@ -299,6 +329,47 @@ if ($writeHostCount -eq 0 -and $consoleErrorCount -eq 0) {
     }
     foreach ($f in $findings) {
         Write-DotbotCommand "$f"
+    }
+}
+
+Write-BlankLine
+
+Write-DotbotSection -Title "WORKSPACE TRACKING"
+
+$trackedWorkspaceTrees = [ordered]@{
+    '.bot/workspace/tasks'     = '.bot/workspace/tasks/standalone/task.json'
+    '.bot/workspace/decisions' = '.bot/workspace/decisions/decision.md'
+    '.bot/content'             = '.bot/content/workflows/workflow.json'
+    '.bot/hooks'               = '.bot/hooks/verify/hook.ps1'
+    '.bot/settings'            = '.bot/settings/settings.json'
+}
+$projectRoot = Split-Path $BotRoot -Parent
+
+$gitCommonDir = & git -C $projectRoot rev-parse --git-common-dir 2>$null
+if ($LASTEXITCODE -ne 0 -or -not $gitCommonDir) {
+    Write-Check "Workspace tracking" "not a git repository — skipped" Pass
+} else {
+    $commonCandidate = if ([System.IO.Path]::IsPathRooted($gitCommonDir)) {
+        $gitCommonDir
+    } else {
+        Join-Path $projectRoot $gitCommonDir
+    }
+    $resolvedCommon = Resolve-Path -LiteralPath $commonCandidate -ErrorAction SilentlyContinue
+    if ($resolvedCommon) { $projectRoot = Split-Path $resolvedCommon.Path -Parent }
+
+    $ignoredTrees = 0
+    foreach ($tree in $trackedWorkspaceTrees.Keys) {
+        $source = & git -C $projectRoot check-ignore -v --no-index -- $trackedWorkspaceTrees[$tree] 2>$null
+        if ($LASTEXITCODE -ne 0 -or -not $source) { continue }
+        $ignoredTrees++
+        $rule = ("$($source | Select-Object -First 1)" -split "`t")[0]
+        Write-Check $tree "ignored by $rule — changes here are invisible to git" Fail
+    }
+    if ($ignoredTrees -eq 0) {
+        Write-Check "Workspace tracking" "$($trackedWorkspaceTrees.Count) tracked trees, none ignored" Pass
+    } else {
+        Write-DotbotCommand "Remove the rule that ignores .bot/ from your .gitignore (or core.excludesFile / .git/info/exclude)"
+        Write-DotbotCommand "Then re-track the workspace tree:  git add .bot/workspace/"
     }
 }
 

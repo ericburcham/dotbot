@@ -34,6 +34,10 @@ Import-Module (Join-Path $PSScriptRoot ".." "runtime" "Modules" "Dotbot.Core" "D
 Import-Module (Join-Path $PSScriptRoot ".." "runtime" "Modules" "Dotbot.Process" "Dotbot.Process.psd1") -Force -DisableNameChecking
 Import-Module (Join-Path $PSScriptRoot ".." "cli" "Platform-Functions.psm1") -Force
 
+# Merge registry Machine/User PATH into this process so provider/editor
+# probes in the API modules see every installed tool (Windows split-PATH fix).
+$null = Repair-DotbotProcessPath
+
 # Establish a stable correlation_id for the UI server's lifetime so events
 # emitted from request handlers (e.g. /api/aether/scan) carry a value that
 # joins them to the rest of the server's activity stream. Unconditional —
@@ -608,7 +612,7 @@ function Get-FrameworkStatusPayload {
         branch      = $null
         dirty       = $false
     }
-    if (Test-Path (Join-Path $dotbotHome '.git')) {
+    if (Test-Path -LiteralPath (Join-Path $dotbotHome '.git')) {
         Push-Location $dotbotHome
         try {
             $sha = (& git rev-parse HEAD 2>$null)
@@ -2841,6 +2845,8 @@ $docContext
                             ".svg" { "image/svg+xml" }
                             ".ico" { "image/x-icon" }
                             ".png" { "image/png" }
+                            ".woff2" { "font/woff2" }
+                            ".woff" { "font/woff" }
                             default { "application/octet-stream" }
                         }
                         $isBinary = $extension -in @('.ico', '.png', '.gif', '.jpg', '.jpeg', '.woff', '.woff2')

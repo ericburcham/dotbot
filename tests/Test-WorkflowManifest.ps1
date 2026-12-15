@@ -1461,6 +1461,34 @@ Assert-True -Name "Invoke-WorkflowProcess only increments tasks_completed after 
 Assert-True -Name "Invoke-WorkflowProcess records merge failure heartbeat" `
     -Condition ($workflowSrc -match '"Merge failed:\s*\$\(\$task\.name\)"')
 
+$forceDeleteCount = ([regex]::Matches($workflowSrc, 'branch -D \$branchName')).Count
+Assert-Equal -Name "#683: exactly one task-branch force-delete survives" `
+    -Expected 1 -Actual $forceDeleteCount `
+    -Message "Failure paths must preserve the task branch so committed work is recoverable"
+Assert-True -Name "#683: that force-delete is gated on the branch not being preserved" `
+    -Condition ($workflowSrc -match 'if \(-not \$preserveTerminalBranch\)[\s\S]{0,120}?branch -D \$branchName') `
+    -Message "A 'failed' terminal state must keep its branch; only skipped/cancelled/split delete it"
+Assert-True -Name "#683: a 'failed' terminal state preserves its branch" `
+    -Condition ($workflowSrc -match '\$preserveTerminalBranch = \(\$taskTerminalState -eq ''failed''\)') `
+    -Message "task_set_status(failed) routes through the terminal-state arm, not the provider-failure arm"
+$preserveCount = ([regex]::Matches($workflowSrc, 'preserved at \$failedTip')).Count
+Assert-Equal -Name "#683: every failure arm names the preserved branch" `
+    -Expected 3 -Actual $preserveCount `
+    -Message "Executor failure, provider failure and a 'failed' terminal must each report the recoverable branch"
+
+Assert-True -Name "#683: run completion counts integration-branch commits over the base" `
+    -Condition ($workflowSrc -match 'rev-list --count "\$resolvedBase\.\.\$integrationBranch"') `
+    -Message "Expected an ahead-count before pushing the integration branch"
+Assert-True -Name "#683: integration-branch push is gated on that count" `
+    -Condition ($workflowSrc -match 'if \(\$integrationAhead -gt 0\)[\s\S]*?push -u origin \$integrationBranch') `
+    -Message "An empty integration branch must not be pushed"
+Assert-True -Name "#683: an empty integration branch is reaped at run completion" `
+    -Condition (($workflowSrc -match 'if \(\$integrationAhead -eq 0\)') -and ($workflowSrc -match 'branch -d \$integrationBranch')) `
+    -Message "Expected the empty integration branch to be deleted (with the safe -d) at run completion"
+Assert-True -Name "#683: the reap skips a branch a retained worktree still merges into" `
+    -Condition ($workflowSrc -match '\$integrationStillTargeted[\s\S]*?base_branch -eq \$integrationBranch') `
+    -Message "Deleting a base_branch still named in the worktree map breaks the parked task's later merge"
+
 Write-Host ""
 
 # ═══════════════════════════════════════════════════════════════════
@@ -1509,6 +1537,57 @@ Assert-True -Name "Test-TaskOutput supports legacy required_outputs alias" `
     -Condition ($workflowSrc -match "'required_outputs'")
 Assert-True -Name "Test-TaskOutput supports outputs_dir + min_output_count" `
     -Condition (($workflowSrc -match 'outputs_dir') -and ($workflowSrc -match 'min_output_count'))
+# Resume-after-approval: when the delta is below min_output_count, non-tasks/
+# outputs must fall back to the absolute file count so a resumed run whose
+# artifact already exists in the worktree passes validation instead of being
+# escalated to needs-input. tasks/ outputs keep strict delta enforcement.
+Assert-True -Name "Test-TaskOutput falls back to absolute count for non-tasks/ on zero delta" `
+    -Condition ($workflowSrc -match 'if\s*\(\$isTasksOutput\s+-or\s+\$fileCount\s+-lt\s+\$minCount\)') `
+    -Message "Resume-after-approval would fail when delta is 0 and the artifact already exists unless non-tasks/ outputs fall back to the absolute file count."
+# #568 bug 3 (behavioral): an output declared as a repo-rooted path
+# (".bot/workspace/product/x.md") must resolve to the SAME file as a bare "x.md",
+# not double-join onto $ProductDir (which already ends in workspace/product).
+# Extract just Test-TaskOutput from the script and exercise it against a temp tree.
+$ttoAst = [System.Management.Automation.Language.Parser]::ParseFile($workflowProcessPath, [ref]$null, [ref]$null)
+$ttoFn = $ttoAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-TaskOutput' }, $true)
+Assert-True -Name "Test-TaskOutput function is extractable" -Condition ([bool]$ttoFn)
+if ($ttoFn) {
+    . ([ScriptBlock]::Create($ttoFn.Extent.Text))
+    $ttoRoot = Join-Path ([System.IO.Path]::GetTempPath()) "dotbot-tto-$([System.Guid]::NewGuid().ToString().Substring(0,8))"
+    $ttoBot = Join-Path $ttoRoot ".bot"
+    $ttoProd = Join-Path $ttoBot "workspace/product"
+    New-Item -ItemType Directory -Force -Path (Join-Path $ttoProd "briefing/repos") | Out-Null
+    Set-Content -Path (Join-Path $ttoProd "research-repos.md") -Value "x"
+    Set-Content -Path (Join-Path $ttoProd "briefing/repos/Foo.md") -Value "x"
+    try {
+        Assert-True -Name "Test-TaskOutput: bare filename validates" `
+            -Condition ($null -eq (Test-TaskOutput -Task @{ outputs = @('research-repos.md') } -BotRoot $ttoBot -ProductDir $ttoProd))
+        Assert-True -Name "Test-TaskOutput: rooted .bot/ path validates (no double-join)" `
+            -Condition ($null -eq (Test-TaskOutput -Task @{ outputs = @('.bot/workspace/product/research-repos.md') } -BotRoot $ttoBot -ProductDir $ttoProd)) `
+            -Message "A repo-rooted output entry must resolve under ProductDir, not double-join to .bot/workspace/product/.bot/workspace/product/..."
+        Assert-True -Name "Test-TaskOutput: nested rooted .bot/ path validates" `
+            -Condition ($null -eq (Test-TaskOutput -Task @{ outputs = @('.bot/workspace/product/briefing/repos/Foo.md') } -BotRoot $ttoBot -ProductDir $ttoProd))
+        # A fully-qualified absolute path (platform-native: C:\... on Windows,
+        # /tmp/... on Linux/macOS) must be used as-is, not trimmed and re-joined
+        # under ProductDir. Build a real absolute path to an existing fixture file.
+        $absOut = (Resolve-Path (Join-Path $ttoProd "research-repos.md")).Path
+        Assert-True -Name "Test-TaskOutput: fully-qualified absolute path validates" `
+            -Condition ($null -eq (Test-TaskOutput -Task @{ outputs = @($absOut) } -BotRoot $ttoBot -ProductDir $ttoProd)) `
+            -Message "An absolute output path must be tested as-is (regression: POSIX /tmp/... was treated as relative and joined under ProductDir)."
+        Assert-True -Name "Test-TaskOutput: genuinely missing output is reported" `
+            -Condition ((Test-TaskOutput -Task @{ outputs = @('does-not-exist.md') } -BotRoot $ttoBot -ProductDir $ttoProd) -match 'not produced')
+    } finally {
+        Remove-Item $ttoRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# #568 bug 1: the clarification apply-answers recipe must resolve through the content
+# resolver (project -> user -> framework), not a hardcoded $BotRoot/recipes path that
+# dotbot never materialises (which made the file always missing inside a worktree).
+Assert-True -Name "Clarification apply-answers resolves recipe via Resolve-DotbotContent" `
+    -Condition (($workflowSrc -match "Resolve-DotbotContent\s+-BotRoot\s+\`$BotRoot\s+-Type\s+recipes\s+-Name\s+'includes/adjust-after-answers\.md'") -and
+                (-not ($workflowSrc -match 'Join-Path\s+\$BotRoot\s+"recipes/includes/adjust-after-answers\.md"'))) `
+    -Message "adjust-after-answers.md must be resolved via Resolve-DotbotContent, not a hardcoded .bot/recipes path that is never materialised."
 Assert-True -Name "Measure-TaskFile counts workflow-run task files" `
     -Condition (($workflowSrc -match 'Get-ChildItem\s+-LiteralPath\s+\$tasksRoot\s+-Recurse\s+-Filter\s+''\*\.json''') -and
                 ($workflowSrc -match "\$_.Name\s+-ne\s+'run\.json'")) `
